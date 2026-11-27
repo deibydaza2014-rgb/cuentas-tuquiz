@@ -2197,26 +2197,39 @@ try:
                             idx_ri_sel = ri_labels.index(sel_ri_lbl)
                             n_cta_ri, _, tasa_ri = CATALOGO_RETEICA_SIIGO[idx_ri_sel]
 
-                            # Auto-recalcular si cambió la cuenta de retención o la Base Gravable
+                            # Auto-recalcular si cambió la cuenta de retención o la Base Gravable (siempre antes de instanciar widgets)
+                            _k_rf_val = f"rf_h2_{r_idx}"
+                            _k_ri_val = f"ri_h2_{r_idx}"
                             _ret_sig_k = f"ret_sig_{r_idx}"
                             _ret_sig_now = (round(float(n_base), 2), n_cta_rf, n_cta_ri)
+                            if _k_rf_val not in st.session_state:
+                                st.session_state[_k_rf_val] = float(fac_sel["ReteFuente"])
+                            if _k_ri_val not in st.session_state:
+                                st.session_state[_k_ri_val] = float(fac_sel["ReteICA"])
                             if _ret_sig_k not in st.session_state:
                                 st.session_state[_ret_sig_k] = (round(float(fac_sel["Base"]), 2), cur_rf_c, cur_ri_c)
                             if st.session_state[_ret_sig_k] != _ret_sig_now:
-                                st.session_state[f"rf_h2_{r_idx}"] = round(float(n_base) * tasa_rf, 2)
-                                st.session_state[f"ri_h2_{r_idx}"] = round(float(n_base) * tasa_ri, 2)
+                                st.session_state[_k_rf_val] = round(float(n_base) * tasa_rf, 2)
+                                st.session_state[_k_ri_val] = round(float(n_base) * tasa_ri, 2)
                                 st.session_state[_ret_sig_k] = _ret_sig_now
 
                             c_rv1, c_rv2 = st.columns(2)
                             with c_rv1:
-                                n_rfte = st.number_input(f"ReteFuente ({tasa_rf*100:g}%) ($):", value=float(st.session_state.get(f"rf_h2_{r_idx}", float(fac_sel["ReteFuente"]))), step=100.0, key=f"rf_h2_{r_idx}")
+                                n_rfte = st.number_input(f"ReteFuente ({tasa_rf*100:g}%) ($):", step=100.0, key=_k_rf_val)
                             with c_rv2:
-                                n_rica = st.number_input(f"ReteICA ({tasa_ri*1000:g}‰) ($):", value=float(st.session_state.get(f"ri_h2_{r_idx}", float(fac_sel["ReteICA"]))), step=100.0, key=f"ri_h2_{r_idx}")
+                                n_rica = st.number_input(f"ReteICA ({tasa_ri*1000:g}‰) ($):", step=100.0, key=_k_ri_val)
 
-                            if st.button(f"⚡ Recalcular Retenciones sobre Base (${n_base:,.0f})", key=f"btn_recalc_ret_{r_idx}", use_container_width=True):
-                                st.session_state[f"rf_h2_{r_idx}"] = round(float(n_base) * tasa_rf, 2)
-                                st.session_state[f"ri_h2_{r_idx}"] = round(float(n_base) * tasa_ri, 2)
-                                st.rerun()
+                            def _cb_recalc_ret(_k_rf=_k_rf_val, _k_ri=_k_ri_val, _k_sig=_ret_sig_k, _b=float(n_base), _trf=tasa_rf, _tri=tasa_ri, _crf=n_cta_rf, _cri=n_cta_ri):
+                                st.session_state[_k_rf] = round(_b * _trf, 2)
+                                st.session_state[_k_ri] = round(_b * _tri, 2)
+                                st.session_state[_k_sig] = (round(_b, 2), _crf, _cri)
+
+                            st.button(
+                                f"⚡ Recalcular Retenciones sobre Base (${n_base:,.0f})",
+                                key=f"btn_recalc_ret_{r_idx}",
+                                use_container_width=True,
+                                on_click=_cb_recalc_ret,
+                            )
 
                         # BOTONES RAPIDOS PARA AGREGAR APARTADOS ADICIONALES A ESTA FACTURA
                         st.markdown("##### ➕ Agregar Conceptos Adicionales a esta Factura:")
