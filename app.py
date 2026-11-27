@@ -1262,8 +1262,15 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
             })
         return [], pd.DataFrame(filas_cruce), {}
 
+    from itertools import combinations
     usadas = set()
-    # 1) Cruce directo contra cada concepto SIN IVA del PDF del Agente
+
+    def _es_nota_credito(row_r):
+        tc_r = str(row_r.get("Tipo Comp", "") or "").strip()
+        fn_r = str(row_r.get("Factura", "") or "").strip().upper()
+        return tc_r == "17" or fn_r.startswith("NC-") or fn_r.startswith("NC ")
+
+    # 1) Cruce directo contra cada concepto SIN IVA del PDF del Agente (individual o suma exacta del mismo tercero)
     for c in (conceptos_sin_iva or []):
         val_obj = float(c["Valor ($)"])
         if c["es_impuesto"]:
@@ -1276,10 +1283,13 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
             })
             continue
 
+        tol_cercana = min(1500.0, max(200.0, val_obj * 0.005))
         mejor_fac = None
         mejor_dif = None
         mejor_desc = ""
         for _, r in df_cands.iterrows():
+            if _es_nota_credito(r):
+                continue
             fn = str(r["Factura"]).strip()
             if fn in usadas:
                 continue
@@ -1292,8 +1302,6 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
             if not difs:
                 continue
             d_min = min(difs)
-            # Tolerancia estricta: exacto o redondeo de centavos/pesos (máx $200 o 0.5% del valor)
-            tol_cercana = min(1500.0, max(200.0, val_obj * 0.005))
             if d_min <= tol_cercana and (mejor_dif is None or d_min < mejor_dif):
                 mejor_dif = d_min
                 mejor_fac = fn
@@ -1311,13 +1319,60 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
                 "Diferencia ($)": round(mejor_dif, 2),
             })
         else:
-            filas_cruce.append({
-                "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
-                "Valor Agente ($)": val_obj,
-                "Tipo": c["Tipo"],
-                "Factura Tercero Relacionada": "⚠️ Sin factura tercero en el lote",
-                "Diferencia ($)": val_obj,
-            })
+            # Intentar suma exacta de 2 o 3 facturas del MISMO tercero (sin Notas Crédito)
+            grupos_auto = {}
+            for _, r in df_cands.iterrows():
+                if _es_nota_credito(r):
+                    continue
+                fn = str(r["Factura"]).strip()
+                if fn in usadas:
+                    continue
+                nk = nit_limpio(r.get("NIT Emisor", "")) or str(r.get("Proveedor", "")).strip().upper()[:18]
+                grupos_auto.setdefault(nk, []).append((
+                    fn,
+                    str(r.get("Proveedor", ""))[:20],
+                    float(r.get("Total", 0.0) or 0.0),
+                    float(r.get("Base", 0.0) or 0.0),
+                    float(r.get("Neto a Pagar", 0.0) or r.get("Total", 0.0) or 0.0),
+                ))
+            mejor_comb = None
+            mejor_comb_dif = None
+            for nk, pool_n in grupos_auto.items():
+                if len(pool_n) < 2:
+                    continue
+                pool_n = pool_n[:12]
+                for k_sz in (2, 3):
+                    if len(pool_n) < k_sz:
+                        continue
+                    for comb in combinations(pool_n, k_sz):
+                        s_t = sum(x[2] for x in comb)
+                        s_b = sum(x[3] for x in comb)
+                        s_n = sum(x[4] for x in comb)
+                        d_c = min(abs(sv - val_obj) for sv in (s_t, s_b, s_n) if sv > 0)
+                        if d_c <= tol_cercana and (mejor_comb_dif is None or d_c < mejor_comb_dif):
+                            mejor_comb_dif = d_c
+                            mejor_comb = comb
+            if mejor_comb is not None:
+                fns_c = [x[0] for x in mejor_comb]
+                for fn_c in fns_c:
+                    usadas.add(fn_c)
+                    sugeridas.append(fn_c)
+                    motivo_por_fac[fn_c] = f"⭐ Suma exacta con '{c['Concepto (Sin IVA)'][:22]}' (${val_obj:,.0f})"
+                filas_cruce.append({
+                    "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                    "Valor Agente ($)": val_obj,
+                    "Tipo": c["Tipo"],
+                    "Factura Tercero Relacionada": f"✅ SUMA ({' + '.join(fns_c)}) — {mejor_comb[0][1]}",
+                    "Diferencia ($)": round(mejor_comb_dif, 2),
+                })
+            else:
+                filas_cruce.append({
+                    "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                    "Valor Agente ($)": val_obj,
+                    "Tipo": c["Tipo"],
+                    "Factura Tercero Relacionada": "⚠️ Sin factura tercero en el lote",
+                    "Diferencia ($)": val_obj,
+                })
 
     # 2) Si no hubo PDF o no se hallaron conceptos sin IVA, sugerir por saldo sin IVA + proveedores logísticos cercanos en fecha
     if not conceptos_sin_iva:
@@ -1368,6 +1423,9 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
             ))
 
     df_disp = df_cands[~df_cands["Factura"].astype(str).str.strip().isin(sel_set)].copy() if (df_cands is not None and not df_cands.empty) else pd.DataFrame()
+    if not df_disp.empty:
+        _es_nc_mask = (df_disp["Tipo Comp"].astype(str).str.strip() == "17") | (df_disp["Factura"].astype(str).str.strip().str.upper().str.startswith("NC-")) | (df_disp["Factura"].astype(str).str.strip().str.upper().str.startswith("NC "))
+        df_disp = df_disp[~_es_nc_mask].copy()
     f_ag = pd.to_datetime(ag_row.get("Fecha"), dayfirst=True, errors="coerce")
     faltantes = []
 
@@ -3064,13 +3122,12 @@ try:
                     conceptos_sin_iva = extraer_conceptos_sin_iva_pdf(pdf_ag_b)
                     sugeridas_facs, df_cruce_sin_iva, motivo_por_fac = sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva)
 
-                    # Si el paquete aún no tiene selección manual ni está validado, pre-cargar automáticamente las facturas que cruzan con los conceptos SIN IVA
-                    if not es_val and not pq_act.get("auto_scan_done", False):
-                        if not pq_act.get("terceros_facs") and sugeridas_facs:
-                            pq_act["terceros_facs"] = list(sugeridas_facs)
+                    # Si el paquete aún no tiene selección manual ni está validado, pre-cargar automáticamente las facturas que cruzan
+                    if not es_val and not pq_act.get("terceros_facs") and sugeridas_facs and not pq_act.get("usuario_limpio_terc", False):
+                        pq_act["terceros_facs"] = list(sugeridas_facs)
                         pq_act["auto_scan_done"] = True
 
-                    # Ordenar opciones: primero las facturas sugeridas (⭐ MATCH con conceptos sin IVA), luego el resto
+                    # Ordenar opciones: primero las facturas sugeridas (⭐ MATCH), luego el resto
                     cand_opts = []
                     lbl_to_fac = {}
                     for es_sug_pass in (True, False):
@@ -3089,8 +3146,12 @@ try:
                     if k_ms_terc not in st.session_state:
                         st.session_state[k_ms_terc] = def_lbls
                     else:
-                        # Filtrar cualquier etiqueta obsoleta si cambió el lote
-                        st.session_state[k_ms_terc] = [l for l in st.session_state[k_ms_terc] if l in lbl_to_fac]
+                        validos_act = [l for l in st.session_state[k_ms_terc] if l in lbl_to_fac]
+                        # Si cambiaron las etiquetas (ej. actualización de formato) y quedaron vacías pese a existir terceros_facs, restaurar def_lbls
+                        if not validos_act and def_lbls:
+                            st.session_state[k_ms_terc] = def_lbls
+                        else:
+                            st.session_state[k_ms_terc] = validos_act
 
                     c_t1, c_t2 = st.columns([1.0, 1.5])
                     with c_t1:
@@ -3113,7 +3174,12 @@ try:
                             key=k_ms_terc,
                         )
                         if not es_val:
-                            pq_act["terceros_facs"] = [lbl_to_fac[l] for l in sel_terc if l in lbl_to_fac]
+                            nuevos_t = [lbl_to_fac[l] for l in sel_terc if l in lbl_to_fac]
+                            if not nuevos_t and pq_act.get("terceros_facs"):
+                                pq_act["usuario_limpio_terc"] = True
+                            elif nuevos_t:
+                                pq_act["usuario_limpio_terc"] = False
+                            pq_act["terceros_facs"] = nuevos_t
 
                         def _cb_auto_sugerir(_k=k_ms_terc, _lbls=[lbl for lbl, fn in lbl_to_fac.items() if fn in sugeridas_facs], _pq=pq_act, _facs=list(sugeridas_facs)):
                             st.session_state[_k] = _lbls
@@ -3175,7 +3241,9 @@ try:
                                                 lbls_vinc = [l for l, fn in lbl_to_fac.items() if fn in facs_vinc]
                                                 if lbls_vinc:
                                                     dias_txt = f"±{sg['dias']}d" if sg["dias"] < 90 else "s/f"
-                                                    pref_ic = f"🧩 SUMA ({len(facs_vinc)} facs)" if sg.get("es_suma") else "➕ Vincular"
+                                                    pref_ic = f"🧩 {len(facs_vinc)} facs:" if sg.get("es_suma") else "➕"
+                                                    f_corta = "+".join([f[:5] for f in str(sg["fecha"]).split(" + ")][:2])
+                                                    prov_c = str(sg["proveedor"])[:14]
 
                                                     def _cb_vinc_sug(_k=k_ms_terc, _lbls=lbls_vinc, _pq=pq_act, _fns=facs_vinc, _fid=fid):
                                                         cur_l = list(st.session_state.get(_k, []))
@@ -3186,10 +3254,11 @@ try:
                                                         for _fn in _fns:
                                                             if _fn not in _pq.get("terceros_facs", []):
                                                                 _pq.setdefault("terceros_facs", []).append(_fn)
+                                                        _pq["usuario_limpio_terc"] = False
                                                         _pq.get("recordatorios_pago", {}).pop(_fid, None)
 
                                                     st.button(
-                                                        f"{pref_ic} {sg['factura']} — {sg['proveedor']} | 📅 {sg['fecha']} ({dias_txt}) | ${sg['total']:,.2f} (Dif ${sg['dif']:,.2f})",
+                                                        f"{pref_ic} {sg['factura']} · {prov_c} · 📅 {f_corta} ({dias_txt}) · ${sg['total']:,.0f} (Dif ${sg['dif']:,.0f})",
                                                         key=f"btn_vinc_{pq_id}_{fid}_{s_idx}",
                                                         disabled=es_val,
                                                         use_container_width=True,
