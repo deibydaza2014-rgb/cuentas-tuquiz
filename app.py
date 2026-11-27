@@ -1184,8 +1184,8 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
             if not difs:
                 continue
             d_min = min(difs)
-            # Tolerancia: exacto hasta $50 o 0.5%, o cercano por TRM hasta 2.5% (máx $25,000)
-            tol_cercana = min(25000.0, max(500.0, val_obj * 0.025))
+            # Tolerancia estricta: exacto o redondeo de centavos/pesos (máx $200 o 0.5% del valor)
+            tol_cercana = min(1500.0, max(200.0, val_obj * 0.005))
             if d_min <= tol_cercana and (mejor_dif is None or d_min < mejor_dif):
                 mejor_dif = d_min
                 mejor_fac = fn
@@ -1263,12 +1263,12 @@ def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion
         nit_t = str(t.get("NIT Emisor", "")).strip()
         fac_t = str(t.get("Factura", "")).strip()
         cta_t = str(t.get("Cuenta Pasivo Especifica") or t.get("Cta Contrapartida") or CUENTA_CXP_AGENCIA_ADUANA).strip()
-        val_cruce = round(float(t.get("Base", 0.0) or 0.0) + float(t.get("IVA", 0.0) or 0.0) + float(t.get("IVA Importación", 0.0) or 0.0), 2)
+        val_cruce = round(float(t.get("Neto a Pagar", 0.0) or 0.0), 2)
         if val_cruce <= 0:
             val_cruce = round(float(t.get("Total", 0.0) or 0.0), 2)
         asiento.append({
             "Código Cuenta": cta_t,
-            "Descripción de la Cuenta": f"Cancela CxP {prov_t} (Fac {fac_t})",
+            "Descripción de la Cuenta": f"Cruce CxP {prov_t} (Fac {fac_t})",
             "Tercero / NIT": nit_t,
             "Débito ($)": val_cruce,
             "Crédito ($)": 0.0,
@@ -1298,18 +1298,18 @@ def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion
 
     dif = round(tot_agente - suma_deb, 2)
     if dif > 0.01:
-        if modo == "transito":
+        if modo == "no_deducible":
             asiento.append({
-                "Código Cuenta": CUENTA_IMPORTACION_TRANSITO,
-                "Descripción de la Cuenta": f"Inventario en Tránsito / Saldo Agente Fac {fac_ag}",
+                "Código Cuenta": CUENTA_NO_DEDUCIBLE,
+                "Descripción de la Cuenta": f"Gastos No Deducibles Importación (Sin soporte DIAN) Fac {fac_ag}",
                 "Tercero / NIT": nit_ag,
                 "Débito ($)": dif,
                 "Crédito ($)": 0.0,
             })
-        elif modo == "no_deducible":
+        else:
             asiento.append({
-                "Código Cuenta": CUENTA_NO_DEDUCIBLE,
-                "Descripción de la Cuenta": f"Gastos No Deducibles Importación (Sin soporte DIAN) Fac {fac_ag}",
+                "Código Cuenta": CUENTA_IMPORTACION_TRANSITO,
+                "Descripción de la Cuenta": f"Inventario en Tránsito / Saldo Agente Fac {fac_ag}",
                 "Tercero / NIT": nit_ag,
                 "Débito ($)": dif,
                 "Crédito ($)": 0.0,
@@ -2776,11 +2776,23 @@ try:
                             on_click=_cb_auto_sugerir,
                         )
 
-                    if not df_cruce_sin_iva.empty:
-                        with st.expander(f"🔍 Conceptos SIN IVA detectados en el PDF del Agente ({len(df_cruce_sin_iva)} ítems) y su cruce automático", expanded=True):
-                            st.dataframe(df_cruce_sin_iva, use_container_width=True, hide_index=True)
+
 
                     df_terc_sel = df_p[df_p["Factura"].astype(str).str.strip().isin(pq_act.get("terceros_facs", []))]
+                    if not df_terc_sel.empty:
+                        df_res_terc = pd.DataFrame([
+                            {
+                                "Factura Tercero": str(t.get("Factura", "")).strip(),
+                                "Proveedor": str(t.get("Proveedor", ""))[:32],
+                                "NIT": str(t.get("NIT Emisor", "")).strip(),
+                                "Cuenta CxP (Cruce)": str(t.get("Cuenta Pasivo Especifica") or t.get("Cta Contrapartida") or CUENTA_CXP_AGENCIA_ADUANA).strip(),
+                                "Total Factura ($)": round(float(t.get("Total", 0.0) or 0.0), 2),
+                                "CxP a Cruzar ($)": round(float(t.get("Neto a Pagar", 0.0) or t.get("Total", 0.0) or 0.0), 2),
+                            }
+                            for _, t in df_terc_sel.iterrows()
+                        ])
+                        st.markdown(f"##### 🔗 Facturas de Terceros Seleccionadas para Cruce de CxP ({len(df_res_terc)}):")
+                        st.dataframe(df_res_terc, use_container_width=True, hide_index=True)
                     modo_act = pq_act.get("modo", "triangulacion")
 
                     # Los 3 botones claros de tratamiento
