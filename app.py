@@ -1115,21 +1115,92 @@ def extraer_conceptos_sin_iva_pdf(pdf_bytes):
     return conceptos_sin_iva
 
 
-def buscar_pdf_factura_en_store(pdf_store, fac_row):
-    """Localiza los bytes del PDF oficial DIAN de una factura en el almacén desbloqueado."""
-    if pdf_store is None:
+def buscar_pdf_factura_en_store(pdf_store, fac_row, pdf_store_raw=None, nit_receptor="", clave_extra=""):
+    """
+    Localiza los bytes del PDF oficial DIAN de una factura con búsqueda inteligente en 4 niveles:
+      1) Nombre exacto renombrado en disco desbloqueado.
+      2) Factura completa (ej. NC30280) o Folio numérico + NIT/Proveedor (ej. nc08605026090122600030280.pdf).
+      3) Prefijo de CUFE/CUDE en el nombre del archivo.
+      4) Búsqueda dentro del texto extraído de los PDFs cargados (CUFE o Folio + NIT).
+    Revisa tanto pdf_store (desbloqueados) como pdf_store_raw (originales, desbloqueando al vuelo).
+    """
+    stores = []
+    if pdf_store is not None:
+        stores.append((pdf_store, False))
+    if pdf_store_raw is not None:
+        stores.append((pdf_store_raw, True))
+    if not stores:
         return None, ""
+
+    def _leer_bytes(st_obj, es_raw, fn):
+        b = st_obj.get(fn)
+        if not b:
+            return None
+        if es_raw:
+            b, _ = desbloquear_pdf_bytes(b, nit_receptor=nit_receptor, clave_extra=clave_extra)
+        return b
+
+    # Nivel 1: Nombre exacto
     nom_pdf = str(fac_row.get("Soporte PDF Renombrado", "") or "").strip()
     if nom_pdf:
-        b = pdf_store.get(nom_pdf)
-        if b:
-            return b, nom_pdf
+        for st_obj, es_raw in stores:
+            b = _leer_bytes(st_obj, es_raw, nom_pdf)
+            if b:
+                return b, nom_pdf
+
     fac_num = str(fac_row.get("Factura", "") or "").strip()
+    folio = str(fac_row.get("Folio", "") or "").strip()
+    if not folio:
+        m_dig = re.search(r"(\d{3,})", fac_num)
+        folio = m_dig.group(1) if m_dig else ""
+    folio_sin_ceros = folio.lstrip("0") or folio
     f_clean = re.sub(r"[^a-zA-Z0-9]", "", fac_num).upper()
-    if f_clean and len(f_clean) >= 4:
-        for cand_fn in pdf_store.list_files():
-            if f_clean in re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper():
-                return pdf_store.get(cand_fn), cand_fn
+    nit_e = nit_limpio(fac_row.get("NIT Emisor", ""))
+    nit_9 = nit_e[:9] if len(nit_e) >= 9 else nit_e
+    prov_pal = re.sub(r"[^A-Z0-9]", "", str(fac_row.get("Proveedor", "")).upper().split()[0]) if str(fac_row.get("Proveedor", "")).strip() else ""
+    cufe = re.sub(r"[^a-zA-Z0-9]", "", str(fac_row.get("CUFE", "") or "")).upper()
+
+    # Nivel 2 y 3: Coincidencia por nombre de archivo
+    for st_obj, es_raw in stores:
+        archivos = st_obj.list_files()
+        # 2a) Factura completa (ej. FTGI357, NC30280)
+        if f_clean and len(f_clean) >= 4:
+            for cand_fn in archivos:
+                c_up = re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper()
+                if f_clean in c_up:
+                    return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+        # 2b) Formato DIAN estándar (ej. nc08605026090122600030280.pdf -> contiene NIT y Folio)
+        if folio_sin_ceros and len(folio_sin_ceros) >= 3:
+            for cand_fn in archivos:
+                c_up = re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper()
+                if folio_sin_ceros in c_up and ((nit_9 and nit_9 in c_up) or (prov_pal and len(prov_pal) >= 3 and prov_pal in c_up)):
+                    return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+        # 2c) CUFE en nombre
+        if cufe and len(cufe) >= 16:
+            cufe16 = cufe[:16]
+            for cand_fn in archivos:
+                if cufe16 in re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper():
+                    return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+
+    # Nivel 4: Escaneo del texto interno de los PDFs (cacheado en session_state para velocidad)
+    txt_cache = st.session_state.setdefault("_pdf_txt_search_cache", {})
+    for st_obj, es_raw in stores:
+        for cand_fn in st_obj.list_files():
+            cache_k = f"{'raw' if es_raw else 'un'}:{cand_fn}"
+            if cache_k not in txt_cache:
+                b_tmp = _leer_bytes(st_obj, es_raw, cand_fn)
+                txts = extraer_texto_pdf_bytes(b_tmp) if b_tmp else []
+                txt_cache[cache_k] = re.sub(r"\s+", "", " ".join(txts)).upper()[:12000]
+            t_flat = txt_cache[cache_k]
+            if not t_flat:
+                continue
+            if cufe and len(cufe) >= 20 and cufe[:20] in t_flat:
+                return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+            if f_clean and len(f_clean) >= 4 and f_clean in t_flat and (not nit_9 or nit_9 in t_flat):
+                return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+            if folio_sin_ceros and len(folio_sin_ceros) >= 4 and folio_sin_ceros in t_flat and nit_9 and nit_9 in t_flat:
+                return _leer_bytes(st_obj, es_raw, cand_fn), cand_fn
+
     return None, ""
 
 
@@ -2737,17 +2808,51 @@ try:
 
                 with col_de:
                     st.markdown("#### 📄 Soporte PDF Oficial DIAN")
-                    nom_pdf_esp = str(fac_sel.get("Soporte PDF Renombrado", ""))
-                    pdf_b = pdf_store_unlocked.get(nom_pdf_esp)
-                    if pdf_b is None:
-                        # Buscar por número de factura en los PDFs desbloqueados
-                        f_clean = re.sub(r"[^a-zA-Z0-9]", "", fac_num_str).upper()
-                        for cand_fn in pdf_store_unlocked.list_files():
-                            if f_clean and len(f_clean) >= 4 and f_clean in re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper():
-                                pdf_b = pdf_store_unlocked.get(cand_fn)
-                                nom_pdf_esp = cand_fn
-                                break
-                    renderizar_visor_pdf_oficial(pdf_b, nom_pdf_esp or f"{fac_num_str}.pdf", key_prefix=f"h2_{r_idx}")
+                    pdf_b, nom_pdf_esp = buscar_pdf_factura_en_store(
+                        pdf_store_unlocked,
+                        fac_sel,
+                        pdf_store_raw=pdf_store_raw,
+                        nit_receptor=empresa.get("nit", ""),
+                    )
+                    if pdf_b is not None:
+                        renderizar_visor_pdf_oficial(pdf_b, nom_pdf_esp or f"{fac_num_str}.pdf", key_prefix=f"h2_{r_idx}")
+                    else:
+                        st.info("📄 No se encontró un PDF vinculado automáticamente para esta factura.")
+                        todos_pdfs_disp = sorted(set(pdf_store_unlocked.list_files() + pdf_store_raw.list_files()))
+                        if todos_pdfs_disp:
+                            sel_pdf_man = st.selectbox(
+                                "📎 Vincular un PDF ya cargado en disco:",
+                                ["— Selecciona un PDF —"] + todos_pdfs_disp,
+                                key=f"sel_pdf_man_{r_idx}",
+                            )
+                            if sel_pdf_man != "— Selecciona un PDF —":
+                                if st.button("🔗 Vincular y Mostrar este PDF", key=f"btn_vinc_pdf_{r_idx}", use_container_width=True):
+                                    b_man = pdf_store_unlocked.get(sel_pdf_man)
+                                    if b_man is None:
+                                        b_raw_m = pdf_store_raw.get(sel_pdf_man)
+                                        if b_raw_m:
+                                            b_man, _ = desbloquear_pdf_bytes(b_raw_m, nit_receptor=empresa.get("nit", ""))
+                                            pdf_store_unlocked.put(sel_pdf_man, b_man)
+                                    df_loc_p = normalizar_df_procesado(st.session_state["df_procesado"])
+                                    df_loc_p.at[r_idx, "Soporte PDF Renombrado"] = sel_pdf_man
+                                    st.session_state["df_procesado"] = df_loc_p
+                                    guardar_estado_en_disco(empresa)
+                                    st.rerun()
+                        up_pdf_ind = st.file_uploader(
+                            f"📤 O sube aquí el PDF oficial de {fac_num_str}:",
+                            type=["pdf"],
+                            key=f"up_pdf_ind_{r_idx}",
+                        )
+                        if up_pdf_ind is not None:
+                            b_up, _ = desbloquear_pdf_bytes(up_pdf_ind.read(), nit_receptor=empresa.get("nit", ""))
+                            nom_save = str(fac_sel.get("Soporte PDF Renombrado", "") or f"{fac_num_str}.pdf").strip()
+                            pdf_store_unlocked.put(nom_save, b_up)
+                            df_loc_p = normalizar_df_procesado(st.session_state["df_procesado"])
+                            df_loc_p.at[r_idx, "Soporte PDF Renombrado"] = nom_save
+                            st.session_state["df_procesado"] = df_loc_p
+                            guardar_estado_en_disco(empresa)
+                            st.success(f"✅ PDF vinculado a {fac_num_str}.")
+                            st.rerun()
         else:
             st.info("Carga primero tus facturas en la Pestaña 1 para auditarlas y aprobarlas aquí.")
 
