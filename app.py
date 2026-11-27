@@ -1018,6 +1018,225 @@ def redactar_dictamen_contable(fac_row, es_triang=False):
     return f"**{comp} | Fac {fac} — {prov} (NIT {nit}, {fecha})** · Total **${tot:,.2f}**. {txt_c} {txt_r}"
 
 
+def _parse_monto_col(txt):
+    """Convierte montos en formato colombiano ($ 1.084.295,66) o internacional (1,084,295.66) a float."""
+    s = re.sub(r"[^0-9.,]", "", str(txt or "").strip())
+    if not s:
+        return 0.0
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts[-1]) == 2:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "." in s:
+        parts = s.split(".")
+        if len(parts[-1]) == 3 and len(parts) >= 2:
+            s = s.replace(".", "")
+    try:
+        return round(float(s), 2)
+    except Exception:
+        return 0.0
+
+
+def extraer_conceptos_sin_iva_pdf(pdf_bytes):
+    """
+    Lee el PDF oficial DIAN de la factura del Agente de Importación y extrae los renglones
+    de la tabla de 'Detalles de Productos' que NO tienen IVA (conceptos reembolsables de
+    terceros como Almacenaje, Agenciamiento Aduanero, Gastos Destino, Fletes, Impuestos, etc.).
+    """
+    if not pdf_bytes:
+        return []
+    paginas = extraer_texto_pdf_bytes(pdf_bytes)
+    texto = "\n".join(paginas)
+    if not texto.strip():
+        return []
+
+    # Ubicar la sección de detalles de productos/servicios si existe
+    m_ini = re.search(r"(?:Detalles\s+de\s+Productos|Descripci[oó]n\s+U/M|Nro\.?\s+C[oó]digo\s+Descripci[oó]n)", texto, re.IGNORECASE)
+    bloque = texto[m_ini.start():] if m_ini else texto
+    m_fin = re.search(r"(?:Notas\s+Finales|Datos\s+Totales|Totales\s+de\s+la\s+Factura|Subtotal\s*[:\$]|Valor\s+Total\s+Operaci)", bloque, re.IGNORECASE)
+    if m_fin:
+        bloque = bloque[:m_fin.start()]
+
+    lineas_raw = [re.sub(r"\s+", " ", ln).strip() for ln in bloque.splitlines() if ln.strip()]
+    # Unir líneas de continuación que no empiezan por número de ítem
+    registros = []
+    for ln in lineas_raw:
+        if re.match(r"^(?:Nro\.?|C[oó]digo|Descripci[oó]n|IMPUESTOS|Precio\s+unitario|Detalles\s+de\s+Productos)\b", ln, re.IGNORECASE):
+            continue
+        if re.match(r"^\d{1,3}\s+", ln):
+            registros.append(ln)
+        elif registros:
+            registros[-1] = registros[-1] + " " + ln
+
+    kw_impuestos = ("IMPUESTO", "ARANCEL", "TRIBUTO", "IVA IMPORT", "DIAN", "GRAVAMEN", "DERECHOS DE ADUANA")
+    conceptos_sin_iva = []
+    for reg in registros:
+        # Extraer todos los montos monetarios (con 2 decimales) de la línea
+        montos_str = re.findall(r"\$?\s*\d{1,3}(?:[.,]\d{3})*[.,]\d{2}", reg)
+        if not montos_str:
+            continue
+        montos = [_parse_monto_col(m) for m in montos_str]
+        # Detectar si tiene IVA > 0 (ej. 19.00, 19,00, 5.00, 19%, 5% o tasa seguida de monto IVA)
+        tiene_iva = bool(re.search(r"(?:\b19[.,]00\b|\b5[.,]00\b|\b19\s*%|\b5\s*%)", reg))
+        # El valor principal suele ser el precio unitario / precio de venta (mayor monto > 0, evitando cantidad 1,00)
+        candidatos_val = [v for v in montos if v > 100.0]
+        if not candidatos_val:
+            continue
+        valor_item = candidatos_val[-1]
+        # Verificar heurística adicional: si existe un monto igual a ~19% o ~5% de valor_item en la misma fila, tiene IVA
+        if not tiene_iva:
+            for v in montos:
+                if v > 0 and (abs(v - valor_item * 0.19) <= max(5.0, valor_item * 0.005) or abs(v - valor_item * 0.05) <= max(5.0, valor_item * 0.005)):
+                    tiene_iva = True
+                    break
+        if tiene_iva:
+            continue
+
+        # Limpiar descripción (quitar número de fila inicial y la parte numérica final)
+        desc = re.sub(r"^\d{1,3}\s+", "", reg)
+        desc = re.split(r"\b(?:94|EA|UND|UN|99|ZZ)\s+\d+[.,]\d{2}|\$\s*\d", desc, maxsplit=1)[0]
+        desc = re.sub(r"\s+", " ", desc).strip(" -|:")
+        if not desc:
+            desc = "Concepto sin IVA"
+        es_impuesto = any(k in desc.upper() for k in kw_impuestos)
+        conceptos_sin_iva.append({
+            "Concepto (Sin IVA)": desc[:70],
+            "Valor ($)": valor_item,
+            "Tipo": "🏛️ Impuesto / Tributo DIAN" if es_impuesto else "🤝 Posible Tercero (Reembolso)",
+            "es_impuesto": es_impuesto,
+        })
+    return conceptos_sin_iva
+
+
+def buscar_pdf_factura_en_store(pdf_store, fac_row):
+    """Localiza los bytes del PDF oficial DIAN de una factura en el almacén desbloqueado."""
+    if pdf_store is None:
+        return None, ""
+    nom_pdf = str(fac_row.get("Soporte PDF Renombrado", "") or "").strip()
+    if nom_pdf:
+        b = pdf_store.get(nom_pdf)
+        if b:
+            return b, nom_pdf
+    fac_num = str(fac_row.get("Factura", "") or "").strip()
+    f_clean = re.sub(r"[^a-zA-Z0-9]", "", fac_num).upper()
+    if f_clean and len(f_clean) >= 4:
+        for cand_fn in pdf_store.list_files():
+            if f_clean in re.sub(r"[^a-zA-Z0-9]", "", cand_fn).upper():
+                return pdf_store.get(cand_fn), cand_fn
+    return None, ""
+
+
+def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
+    """
+    Cruza los conceptos SIN IVA detectados en el PDF del Agente contra las demás facturas
+    del lote (por coincidencia exacta o cercana de Total/Base/Neto, o por palabras clave logísticas).
+    Retorna (lista_facturas_sugeridas, df_detalle_cruce, mapa_motivo_por_factura).
+    """
+    sugeridas = []
+    motivo_por_fac = {}
+    filas_cruce = []
+
+    if df_cands is None or df_cands.empty:
+        for c in (conceptos_sin_iva or []):
+            filas_cruce.append({
+                "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                "Valor Agente ($)": c["Valor ($)"],
+                "Tipo": c["Tipo"],
+                "Factura Tercero Relacionada": "— (Impuesto DIAN / 240835)" if c["es_impuesto"] else "⚠️ Sin factura en lote",
+                "Diferencia ($)": 0.0 if c["es_impuesto"] else c["Valor ($)"],
+            })
+        return [], pd.DataFrame(filas_cruce), {}
+
+    usadas = set()
+    # 1) Cruce directo contra cada concepto SIN IVA del PDF del Agente
+    for c in (conceptos_sin_iva or []):
+        val_obj = float(c["Valor ($)"])
+        if c["es_impuesto"]:
+            filas_cruce.append({
+                "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                "Valor Agente ($)": val_obj,
+                "Tipo": c["Tipo"],
+                "Factura Tercero Relacionada": "🏛️ IVA Importación / Tributos (240835)",
+                "Diferencia ($)": 0.0,
+            })
+            continue
+
+        mejor_fac = None
+        mejor_dif = None
+        mejor_desc = ""
+        for _, r in df_cands.iterrows():
+            fn = str(r["Factura"]).strip()
+            if fn in usadas:
+                continue
+            vals_cand = [
+                float(r.get("Total", 0.0) or 0.0),
+                float(r.get("Base", 0.0) or 0.0),
+                float(r.get("Neto a Pagar", 0.0) or 0.0),
+            ]
+            difs = [abs(v - val_obj) for v in vals_cand if v > 0]
+            if not difs:
+                continue
+            d_min = min(difs)
+            # Tolerancia: exacto hasta $50 o 0.5%, o cercano por TRM hasta 2.5% (máx $25,000)
+            tol_cercana = min(25000.0, max(500.0, val_obj * 0.025))
+            if d_min <= tol_cercana and (mejor_dif is None or d_min < mejor_dif):
+                mejor_dif = d_min
+                mejor_fac = fn
+                mejor_desc = f"✅ {fn} — {str(r.get('Proveedor', ''))[:24]} (${float(r.get('Total', 0.0)):,.2f})"
+
+        if mejor_fac is not None:
+            usadas.add(mejor_fac)
+            sugeridas.append(mejor_fac)
+            motivo_por_fac[mejor_fac] = f"⭐ Cruza con '{c['Concepto (Sin IVA)'][:26]}' (${val_obj:,.0f})"
+            filas_cruce.append({
+                "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                "Valor Agente ($)": val_obj,
+                "Tipo": c["Tipo"],
+                "Factura Tercero Relacionada": mejor_desc,
+                "Diferencia ($)": round(mejor_dif, 2),
+            })
+        else:
+            filas_cruce.append({
+                "Concepto sin IVA (PDF Agente)": c["Concepto (Sin IVA)"],
+                "Valor Agente ($)": val_obj,
+                "Tipo": c["Tipo"],
+                "Factura Tercero Relacionada": "⚠️ Sin factura tercero en el lote",
+                "Diferencia ($)": val_obj,
+            })
+
+    # 2) Si no hubo PDF o no se hallaron conceptos sin IVA, sugerir por saldo sin IVA + proveedores logísticos cercanos en fecha
+    if not conceptos_sin_iva:
+        kw_log = ("ADUANA", "ALMACEN", "PUERTO", "DEPOSITO", "ZONA FRANCA", "LOGIST", "CARGO", "DHL", "FEDEX", "UPS", "AGENCIA", "MARITIM", "NAVIER", "FREIGHT", "SHIPPING", "TERMINAL", "CONSOL", "BODEGA", "AEROPUERTO", "PORTUARI")
+        tot_ag = float(ag_row.get("Total", 0.0) or 0.0)
+        iva_ag = float(ag_row.get("IVA", 0.0) or 0.0)
+        iva_imp_ag = float(ag_row.get("IVA Importación", 0.0) or 0.0)
+        base_grav_est = round(iva_ag / 0.19, 2) if iva_ag > 0 else 0.0
+        saldo_sin_iva = max(0.0, round(tot_ag - base_grav_est - iva_ag - iva_imp_ag, 2))
+        f_ag = pd.to_datetime(ag_row.get("Fecha"), errors="coerce")
+        for _, r in df_cands.iterrows():
+            fn = str(r["Factura"]).strip()
+            prov_u = str(r.get("Proveedor", "")).upper()
+            tot_r = float(r.get("Total", 0.0) or 0.0)
+            if any(k in prov_u for k in kw_log) and tot_r > 0 and (saldo_sin_iva <= 0 or tot_r <= saldo_sin_iva * 1.05):
+                f_r = pd.to_datetime(r.get("Fecha"), errors="coerce")
+                cerca_fecha = True
+                if pd.notna(f_ag) and pd.notna(f_r):
+                    cerca_fecha = abs((f_r - f_ag).days) <= 25
+                if cerca_fecha and fn not in usadas:
+                    usadas.add(fn)
+                    sugeridas.append(fn)
+                    motivo_por_fac[fn] = "⭐ Proveedor logístico / aduana en fecha cercana"
+
+    return sugeridas, pd.DataFrame(filas_cruce), motivo_por_fac
+
+
 def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion"):
     """
     modo:
@@ -1104,12 +1323,46 @@ def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion
             "Crédito ($)": abs(dif),
         })
 
+    rfte_ag = round(float(agente_row.get("ReteFuente", 0.0) or 0.0), 2)
+    rica_ag = round(float(agente_row.get("ReteICA", 0.0) or 0.0), 2)
+    asume_ag = bool(agente_row.get("Impuestos Asumidos", False))
+    cta_rf_ag = str(agente_row.get("Cta ReteFuente") or "23652503").strip()
+    cta_ri_ag = str(agente_row.get("Cta ReteICA") or "23680505").strip()
+    if asume_ag and (rfte_ag > 0 or rica_ag > 0):
+        asiento.append({
+            "Código Cuenta": CUENTA_IMPUESTOS_ASUMIDOS,
+            "Descripción de la Cuenta": f"Impuestos Asumidos Agente Fac {fac_ag}",
+            "Tercero / NIT": nit_ag,
+            "Débito ($)": round(rfte_ag + rica_ag, 2),
+            "Crédito ($)": 0.0,
+        })
+    if rfte_ag > 0:
+        _, _trf = TASA_POR_CTA_RFTE.get(cta_rf_ag, ("", 0.0))
+        _rf_pct = f" ({_trf*100:g}%)" if _trf > 0 else ""
+        asiento.append({
+            "Código Cuenta": cta_rf_ag,
+            "Descripción de la Cuenta": f"ReteFuente{_rf_pct} Fac {fac_ag}",
+            "Tercero / NIT": nit_ag,
+            "Débito ($)": 0.0,
+            "Crédito ($)": rfte_ag,
+        })
+    if rica_ag > 0:
+        _, _tri = TASA_POR_CTA_RICA.get(cta_ri_ag, ("", 0.0))
+        _ri_pct = f" ({_tri*1000:g}‰)" if _tri > 0 else ""
+        asiento.append({
+            "Código Cuenta": cta_ri_ag,
+            "Descripción de la Cuenta": f"ReteICA{_ri_pct} Fac {fac_ag}",
+            "Tercero / NIT": nit_ag,
+            "Débito ($)": 0.0,
+            "Crédito ($)": rica_ag,
+        })
+    neto_cxp_ag = round(tot_agente if asume_ag else (tot_agente - rfte_ag - rica_ag), 2)
     asiento.append({
         "Código Cuenta": cta_cxp_ag,
         "Descripción de la Cuenta": f"CxP Agente Importación - {prov_ag} Fac {fac_ag}",
         "Tercero / NIT": nit_ag,
         "Débito ($)": 0.0,
-        "Crédito ($)": tot_agente,
+        "Crédito ($)": neto_cxp_ag,
     })
     return pd.DataFrame(asiento), max(0.0, dif)
 
@@ -2455,9 +2708,39 @@ try:
                             bloqueadas_otros.update(ov_p.get("terceros_facs", []))
 
                     df_cands = df_p[(df_p["Factura"].astype(str).str.strip() != pq_act["agente_fac"]) & (~df_p["Factura"].astype(str).str.strip().isin(bloqueadas_otros))].copy()
-                    cand_opts = [f"{r['Factura']} — {str(r['Proveedor'])[:24]} (${r['Total']:,.0f})" for _, r in df_cands.iterrows()]
-                    lbl_to_fac = {f"{r['Factura']} — {str(r['Proveedor'])[:24]} (${r['Total']:,.0f})": str(r["Factura"]).strip() for _, r in df_cands.iterrows()}
+
+                    # Extraer conceptos SIN IVA del PDF oficial del Agente y sugerir facturas relacionadas automáticamente
+                    pdf_ag_b, _ = buscar_pdf_factura_en_store(pdf_store_unlocked, ag_row)
+                    conceptos_sin_iva = extraer_conceptos_sin_iva_pdf(pdf_ag_b)
+                    sugeridas_facs, df_cruce_sin_iva, motivo_por_fac = sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva)
+
+                    # Si el paquete aún no tiene selección manual ni está validado, pre-cargar automáticamente las facturas que cruzan con los conceptos SIN IVA
+                    if not es_val and not pq_act.get("auto_scan_done", False):
+                        if not pq_act.get("terceros_facs") and sugeridas_facs:
+                            pq_act["terceros_facs"] = list(sugeridas_facs)
+                        pq_act["auto_scan_done"] = True
+
+                    # Ordenar opciones: primero las facturas sugeridas (⭐ MATCH con conceptos sin IVA), luego el resto
+                    cand_opts = []
+                    lbl_to_fac = {}
+                    for es_sug_pass in (True, False):
+                        for _, r in df_cands.iterrows():
+                            fn = str(r["Factura"]).strip()
+                            es_sug = fn in motivo_por_fac
+                            if es_sug != es_sug_pass:
+                                continue
+                            badge = "⭐ " if es_sug else ""
+                            lbl = f"{badge}{fn} — {str(r['Proveedor'])[:24]} (${r['Total']:,.2f})"
+                            cand_opts.append(lbl)
+                            lbl_to_fac[lbl] = fn
+
                     def_lbls = [lbl for lbl, fn in lbl_to_fac.items() if fn in pq_act.get("terceros_facs", [])]
+                    k_ms_terc = f"ms_terc_pq_{pq_id}"
+                    if k_ms_terc not in st.session_state:
+                        st.session_state[k_ms_terc] = def_lbls
+                    else:
+                        # Filtrar cualquier etiqueta obsoleta si cambió el lote
+                        st.session_state[k_ms_terc] = [l for l in st.session_state[k_ms_terc] if l in lbl_to_fac]
 
                     c_t1, c_t2 = st.columns([1.0, 1.5])
                     with c_t1:
@@ -2473,14 +2756,29 @@ try:
                         """, unsafe_allow_html=True)
                     with c_t2:
                         sel_terc = st.multiselect(
-                            "Facturas de Terceros (DHL, Agencia, Puerto) que cruzan con este Agente:",
+                            "Facturas de Terceros (DHL, Agencia, Puerto) que cruzan con este Agente (⭐ = detectadas por conceptos sin IVA):",
                             options=cand_opts,
-                            default=def_lbls,
                             disabled=es_val,
-                            key=f"ms_terc_pq_{pq_id}",
+                            key=k_ms_terc,
                         )
                         if not es_val:
-                            pq_act["terceros_facs"] = [lbl_to_fac[l] for l in sel_terc]
+                            pq_act["terceros_facs"] = [lbl_to_fac[l] for l in sel_terc if l in lbl_to_fac]
+
+                        def _cb_auto_sugerir(_k=k_ms_terc, _lbls=[lbl for lbl, fn in lbl_to_fac.items() if fn in sugeridas_facs], _pq=pq_act, _facs=list(sugeridas_facs)):
+                            st.session_state[_k] = _lbls
+                            _pq["terceros_facs"] = _facs
+
+                        st.button(
+                            f"🔎 Auto-traer facturas relacionadas por conceptos sin IVA ({len(sugeridas_facs)} detectadas)",
+                            key=f"btn_autosug_pq_{pq_id}",
+                            disabled=es_val or len(sugeridas_facs) == 0,
+                            use_container_width=True,
+                            on_click=_cb_auto_sugerir,
+                        )
+
+                    if not df_cruce_sin_iva.empty:
+                        with st.expander(f"🔍 Conceptos SIN IVA detectados en el PDF del Agente ({len(df_cruce_sin_iva)} ítems) y su cruce automático", expanded=True):
+                            st.dataframe(df_cruce_sin_iva, use_container_width=True, hide_index=True)
 
                     df_terc_sel = df_p[df_p["Factura"].astype(str).str.strip().isin(pq_act.get("terceros_facs", []))]
                     modo_act = pq_act.get("modo", "triangulacion")
