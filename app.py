@@ -1237,7 +1237,81 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
     return sugeridas, pd.DataFrame(filas_cruce), motivo_por_fac
 
 
-def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion"):
+def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_seleccionadas):
+    """
+    Identifica qué valores SIN IVA del PDF del Agente (excluyendo impuestos DIAN/240835)
+    NO tienen todavía una factura de tercero seleccionada, y propone hasta 3 facturas
+    candidatas cercanas del lote para que el usuario elija vincular alguna o mandarlo a No Deducible.
+    """
+    if not conceptos_sin_iva:
+        return []
+    sel_set = set(str(x).strip() for x in (facs_seleccionadas or []))
+    # Valores ya cubiertos por las facturas seleccionadas actualmente
+    vals_sel = []
+    if df_cands is not None and not df_cands.empty and sel_set:
+        for _, r in df_cands[df_cands["Factura"].astype(str).str.strip().isin(sel_set)].iterrows():
+            vals_sel.append((
+                str(r["Factura"]).strip(),
+                float(r.get("Total", 0.0) or 0.0),
+                float(r.get("Base", 0.0) or 0.0),
+                float(r.get("Neto a Pagar", 0.0) or 0.0),
+            ))
+
+    df_disp = df_cands[~df_cands["Factura"].astype(str).str.strip().isin(sel_set)].copy() if (df_cands is not None and not df_cands.empty) else pd.DataFrame()
+    f_ag = pd.to_datetime(ag_row.get("Fecha"), errors="coerce")
+    faltantes = []
+
+    for idx_c, c in enumerate(conceptos_sin_iva):
+        if c.get("es_impuesto"):
+            continue
+        val_obj = float(c.get("Valor ($)", 0.0) or 0.0)
+        if val_obj <= 0:
+            continue
+        # Verificar si ya está cubierto por alguna factura actualmente seleccionada
+        cubierto = False
+        tol_cov = min(1500.0, max(200.0, val_obj * 0.005))
+        for _, vt, vb, vn in vals_sel:
+            if any(v > 0 and abs(v - val_obj) <= tol_cov for v in (vt, vb, vn)):
+                cubierto = True
+                break
+        if cubierto:
+            continue
+
+        # Buscar hasta 3 posibles facturas sugeridas en las disponibles (por cercanía de valor <= 20% o fecha cercana)
+        cands_rank = []
+        if not df_disp.empty:
+            for _, r in df_disp.iterrows():
+                fn = str(r["Factura"]).strip()
+                vt = float(r.get("Total", 0.0) or 0.0)
+                vb = float(r.get("Base", 0.0) or 0.0)
+                vn = float(r.get("Neto a Pagar", 0.0) or 0.0)
+                difs = [abs(v - val_obj) for v in (vt, vb, vn) if v > 0]
+                if not difs:
+                    continue
+                d_min = min(difs)
+                pct_dif = d_min / val_obj if val_obj > 0 else 1.0
+                if pct_dif <= 0.20 or d_min <= 50000.0:
+                    f_r = pd.to_datetime(r.get("Fecha"), errors="coerce")
+                    dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 15
+                    cands_rank.append({
+                        "factura": fn,
+                        "proveedor": str(r.get("Proveedor", ""))[:28],
+                        "total": round(vt, 2),
+                        "neto": round(vn if vn > 0 else vt, 2),
+                        "dif": round(d_min, 2),
+                        "score": (pct_dif * 100.0) + (dias * 0.15),
+                    })
+            cands_rank.sort(key=lambda x: x["score"])
+
+        faltantes.append({
+            "id": f"falt_{idx_c}_{int(round(val_obj))}",
+            "valor": round(val_obj, 2),
+            "sugerencias": cands_rank[:3],
+        })
+    return faltantes
+
+
+def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion", faltantes_nd=0.0):
     """
     modo:
       - 'hoja2': Trae la contabilización propia de la Pestaña 2
@@ -1295,6 +1369,16 @@ def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion
             "Crédito ($)": 0.0,
         })
         suma_deb += iva_imp_ag
+    val_nd_exp = round(float(faltantes_nd or 0.0), 2)
+    if val_nd_exp > 0:
+        asiento.append({
+            "Código Cuenta": CUENTA_NO_DEDUCIBLE,
+            "Descripción de la Cuenta": f"Gasto No Deducible (Factura faltante sin soporte) Fac {fac_ag}",
+            "Tercero / NIT": nit_ag,
+            "Débito ($)": val_nd_exp,
+            "Crédito ($)": 0.0,
+        })
+        suma_deb += val_nd_exp
 
     dif = round(tot_agente - suma_deb, 2)
     if dif > 0.01:
@@ -2793,6 +2877,80 @@ try:
                         ])
                         st.markdown(f"##### 🔗 Facturas de Terceros Seleccionadas para Cruce de CxP ({len(df_res_terc)}):")
                         st.dataframe(df_res_terc, use_container_width=True, hide_index=True)
+                    # Detectar facturas faltantes (valores sin IVA que no aparecieron) con sugerencias o envío a No Deducible
+                    nd_map = pq_act.setdefault("faltantes_nd_map", {})
+                    faltantes_list = detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, pq_act.get("terceros_facs", []))
+                    # Limpiar del mapa ND cualquier faltante que ya fue cubierto al vincular una factura
+                    ids_falt_act = {f_it["id"] for f_it in faltantes_list}
+                    for k_old in list(nd_map.keys()):
+                        if k_old not in ids_falt_act:
+                            nd_map.pop(k_old, None)
+
+                    if faltantes_list:
+                        st.markdown(f"##### ⚠️ Facturas Faltantes por Cruzar ({len(faltantes_list)} valor(es) sin factura exacta):")
+                        for f_it in faltantes_list:
+                            fid = f_it["id"]
+                            fval = f_it["valor"]
+                            sugs_f = f_it["sugerencias"]
+                            ya_en_nd = fid in nd_map
+                            with st.container(border=True):
+                                cf1, cf2 = st.columns([1.4, 1.0])
+                                with cf1:
+                                    if ya_en_nd:
+                                        st.markdown(f"🔴 **Valor sin factura: `${fval:,.2f}`** — *Enviado a No Deducible (`53950501`)*")
+                                    else:
+                                        st.markdown(f"🟠 **Falta factura por `${fval:,.2f}`** — ¿Es alguna de estas posibles facturas del lote?")
+                                        if sugs_f:
+                                            for s_idx, sg in enumerate(sugs_f):
+                                                lbl_match_opt = next((l for l, fn in lbl_to_fac.items() if fn == sg["factura"]), None)
+                                                if lbl_match_opt:
+                                                    def _cb_vinc_sug(_k=k_ms_terc, _lbl=lbl_match_opt, _pq=pq_act, _fn=sg["factura"], _fid=fid):
+                                                        cur_l = list(st.session_state.get(_k, []))
+                                                        if _lbl not in cur_l:
+                                                            cur_l.append(_lbl)
+                                                        st.session_state[_k] = cur_l
+                                                        if _fn not in _pq.get("terceros_facs", []):
+                                                            _pq.setdefault("terceros_facs", []).append(_fn)
+                                                        _pq.get("faltantes_nd_map", {}).pop(_fid, None)
+                                                        if _pq.get("modo") == "hoja2":
+                                                            _pq["modo"] = "triangulacion"
+
+                                                    st.button(
+                                                        f"➕ Vincular {sg['factura']} — {sg['proveedor']} (${sg['total']:,.2f} · Dif ${sg['dif']:,.2f})",
+                                                        key=f"btn_vinc_{pq_id}_{fid}_{s_idx}",
+                                                        disabled=es_val,
+                                                        use_container_width=True,
+                                                        on_click=_cb_vinc_sug,
+                                                    )
+                                        else:
+                                            st.caption("No se encontró ninguna factura parecida en el lote actual.")
+                                with cf2:
+                                    if not ya_en_nd:
+                                        def _cb_send_nd(_pq=pq_act, _fid=fid, _v=fval):
+                                            _pq.setdefault("faltantes_nd_map", {})[_fid] = _v
+                                            if _pq.get("modo") == "hoja2":
+                                                _pq["modo"] = "triangulacion"
+
+                                        st.button(
+                                            f"🔴 No está → Mandar ${fval:,.2f} a No Deducible (53950501)",
+                                            key=f"btn_nd_{pq_id}_{fid}",
+                                            disabled=es_val,
+                                            use_container_width=True,
+                                            on_click=_cb_send_nd,
+                                        )
+                                    else:
+                                        def _cb_undo_nd(_pq=pq_act, _fid=fid):
+                                            _pq.get("faltantes_nd_map", {}).pop(_fid, None)
+
+                                        st.button(
+                                            "↩️ Quitar de No Deducible",
+                                            key=f"btn_undond_{pq_id}_{fid}",
+                                            disabled=es_val,
+                                            use_container_width=True,
+                                            on_click=_cb_undo_nd,
+                                        )
+
+                    total_falt_nd = round(sum(float(v) for v in nd_map.values()), 2)
                     modo_act = pq_act.get("modo", "triangulacion")
 
                     # Los 3 botones claros de tratamiento
@@ -2811,7 +2969,7 @@ try:
                             pq_act["modo"] = "no_deducible"
                             st.rerun()
 
-                    df_as_pq, dif_pq = construir_asiento_triangulacion(ag_row, df_terc_sel, modo=modo_act)
+                    df_as_pq, dif_pq = construir_asiento_triangulacion(ag_row, df_terc_sel, modo=modo_act, faltantes_nd=total_falt_nd)
                     st.dataframe(df_as_pq, use_container_width=True, hide_index=True)
 
                     sd_p = float(df_as_pq["Débito ($)"].sum())
