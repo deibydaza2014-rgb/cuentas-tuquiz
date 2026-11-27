@@ -572,25 +572,57 @@ def escanear_regimen_texto_pdf(texto, nit_emisor=None):
     return "O-48"
 
 
+def generar_claves_pdf_colombia(nit_receptor="", nit_emisor="", clave_extra="", nits_emisores=None):
+    """Genera las variantes más comunes de contraseñas usadas en PDFs DIAN/Colombia (NIT receptor, NIT emisor, formatos con guion/puntos)."""
+    claves = []
+    if clave_extra and str(clave_extra).strip():
+        claves.append(str(clave_extra).strip())
+    claves.append("")
+
+    def _variantes_nit(raw_n):
+        res = []
+        s_raw = str(raw_n or "").strip()
+        if s_raw:
+            res.append(s_raw)
+        nc = nit_limpio(s_raw)
+        if nc and len(nc) >= 7:
+            res.append(nc)
+            if len(nc) > 9:
+                base9 = nc[:9]
+                dv = nc[9:]
+                res.extend([base9, f"{base9}-{dv}"])
+                if len(base9) == 9:
+                    res.extend([f"{base9[:3]}.{base9[3:6]}.{base9[6:]}", f"{base9[:3]}.{base9[3:6]}.{base9[6:]}-{dv}"])
+            elif len(nc) == 9:
+                res.append(f"{nc[:3]}.{nc[3:6]}.{nc[6:]}")
+                # Calcular dígito de verificación DIAN (módulo 11)
+                pesos = [41, 37, 29, 23, 19, 17, 13, 7, 3]
+                try:
+                    suma = sum(int(nc[i]) * pesos[i] for i in range(9))
+                    r = suma % 11
+                    dv = r if r <= 1 else (11 - r)
+                    res.extend([f"{nc}{dv}", f"{nc}-{dv}", f"{nc[:3]}.{nc[3:6]}.{nc[6:]}-{dv}"])
+                except Exception:
+                    pass
+        return res
+
+    claves.extend(_variantes_nit(nit_receptor))
+    claves.extend(["901346412", "9013464125", "901346412-5", "901.346.412-5", "901.346.412"])
+    claves.extend(_variantes_nit(nit_emisor))
+    for ne in (nits_emisores or []):
+        claves.extend(_variantes_nit(ne))
+    return list(dict.fromkeys([c for c in claves if c is not None]))
+
+
 def desbloquear_pdf_bytes(pdf_bytes, nit_receptor="", clave_extra="", nits_emisores=None):
     """Desbloquea un PDF protegido usando el NIT receptor, clave manual o NITs emisores."""
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
         if not reader.is_encrypted:
             return pdf_bytes, True
-        claves = []
-        if clave_extra:
-            claves.append(clave_extra.strip())
-        nr = nit_limpio(nit_receptor)
-        if nr:
-            claves.extend([nr, nr[:-1] if len(nr) > 9 else nr, f"{nr}-5"])
-        claves.extend(["901346412", "9013464125", "901346412-5", ""])
-        for ne in (nits_emisores or []):
-            nc = nit_limpio(ne)
-            if nc and len(nc) >= 7:
-                claves.append(nc)
+        claves = generar_claves_pdf_colombia(nit_receptor=nit_receptor, clave_extra=clave_extra, nits_emisores=nits_emisores)
         desbloqueado = False
-        for pwd in dict.fromkeys(claves):
+        for pwd in claves:
             try:
                 res = reader.decrypt(pwd)
                 if res in (1, 2) or not reader.is_encrypted:
@@ -1137,7 +1169,12 @@ def buscar_pdf_factura_en_store(pdf_store, fac_row, pdf_store_raw=None, nit_rece
         if not b:
             return None
         if es_raw:
-            b, _ = desbloquear_pdf_bytes(b, nit_receptor=nit_receptor, clave_extra=clave_extra)
+            b, _ = desbloquear_pdf_bytes(
+                b,
+                nit_receptor=nit_receptor,
+                clave_extra=clave_extra,
+                nits_emisores=[str(fac_row.get("NIT Emisor", "") or "")],
+            )
         return b
 
     # Nivel 1: Nombre exacto
@@ -1311,13 +1348,15 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
 def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_seleccionadas):
     """
     Identifica qué valores SIN IVA del PDF del Agente (excluyendo impuestos DIAN/240835)
-    NO tienen todavía una factura de tercero seleccionada, y propone hasta 3 facturas
-    candidatas cercanas del lote para que el usuario elija vincular alguna o mandarlo a No Deducible.
+    NO tienen todavía una factura de tercero seleccionada, y propone:
+      1) Combinaciones (suma de 2 o 3 facturas del MISMO tercero/NIT) que alcancen ese valor.
+      2) Facturas individuales cercanas del lote.
+    Incluye Fecha de emisión y días de diferencia respecto a la factura del Agente.
     """
+    from itertools import combinations
     if not conceptos_sin_iva:
         return []
     sel_set = set(str(x).strip() for x in (facs_seleccionadas or []))
-    # Valores ya cubiertos por las facturas seleccionadas actualmente
     vals_sel = []
     if df_cands is not None and not df_cands.empty and sel_set:
         for _, r in df_cands[df_cands["Factura"].astype(str).str.strip().isin(sel_set)].iterrows():
@@ -1329,8 +1368,25 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
             ))
 
     df_disp = df_cands[~df_cands["Factura"].astype(str).str.strip().isin(sel_set)].copy() if (df_cands is not None and not df_cands.empty) else pd.DataFrame()
-    f_ag = pd.to_datetime(ag_row.get("Fecha"), errors="coerce")
+    f_ag = pd.to_datetime(ag_row.get("Fecha"), dayfirst=True, errors="coerce")
     faltantes = []
+
+    # Pre-agrupar facturas disponibles por NIT Emisor para buscar sumas del mismo tercero
+    grupos_nit = {}
+    if not df_disp.empty:
+        for _, r in df_disp.iterrows():
+            nit_k = nit_limpio(r.get("NIT Emisor", "")) or str(r.get("Proveedor", "")).strip().upper()[:18]
+            f_r = pd.to_datetime(r.get("Fecha"), dayfirst=True, errors="coerce")
+            dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 99
+            grupos_nit.setdefault(nit_k, []).append({
+                "factura": str(r["Factura"]).strip(),
+                "proveedor": str(r.get("Proveedor", ""))[:26],
+                "fecha": str(r.get("Fecha", "") or "s/f").strip(),
+                "dias": dias,
+                "total": round(float(r.get("Total", 0.0) or 0.0), 2),
+                "base": round(float(r.get("Base", 0.0) or 0.0), 2),
+                "neto": round(float(r.get("Neto a Pagar", 0.0) or r.get("Total", 0.0) or 0.0), 2),
+            })
 
     for idx_c, c in enumerate(conceptos_sin_iva):
         if c.get("es_impuesto"):
@@ -1338,18 +1394,65 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
         val_obj = float(c.get("Valor ($)", 0.0) or 0.0)
         if val_obj <= 0:
             continue
-        # Verificar si ya está cubierto por alguna factura actualmente seleccionada
+        # Verificar si ya está cubierto por alguna factura (o suma de facturas del mismo tercero) ya seleccionada
         cubierto = False
         tol_cov = min(1500.0, max(200.0, val_obj * 0.005))
         for _, vt, vb, vn in vals_sel:
             if any(v > 0 and abs(v - val_obj) <= tol_cov for v in (vt, vb, vn)):
                 cubierto = True
                 break
+        if not cubierto and len(vals_sel) >= 2:
+            # También considerar cubierto si la suma de 2 o 3 facturas ya seleccionadas alcanza val_obj
+            for k_sz in (2, 3):
+                if len(vals_sel) >= k_sz:
+                    for comb in combinations(vals_sel[:10], k_sz):
+                        s_t = sum(x[1] for x in comb)
+                        s_b = sum(x[2] for x in comb)
+                        s_n = sum(x[3] for x in comb)
+                        if any(abs(sv - val_obj) <= tol_cov for sv in (s_t, s_b, s_n)):
+                            cubierto = True
+                            break
+                if cubierto:
+                    break
         if cubierto:
             continue
 
-        # Buscar hasta 3 posibles facturas sugeridas en las disponibles (por cercanía de valor <= 20% o fecha cercana)
         cands_rank = []
+        # A) Buscar SUMAS de 2 o 3 facturas del MISMO tercero (NIT)
+        for nit_k, items_n in grupos_nit.items():
+            if len(items_n) < 2:
+                continue
+            # Priorizar las 12 más cercanas en fecha para mantener velocidad instantánea
+            pool = sorted(items_n, key=lambda x: x["dias"])[:12]
+            for k_sz in (2, 3):
+                if len(pool) < k_sz:
+                    continue
+                for comb in combinations(pool, k_sz):
+                    s_tot = round(sum(x["total"] for x in comb), 2)
+                    s_bas = round(sum(x["base"] for x in comb), 2)
+                    s_net = round(sum(x["neto"] for x in comb), 2)
+                    difs_c = [(abs(sv - val_obj), sv) for sv in (s_tot, s_bas, s_net) if sv > 0]
+                    if not difs_c:
+                        continue
+                    d_min, val_match = min(difs_c, key=lambda z: z[0])
+                    pct_dif = d_min / val_obj if val_obj > 0 else 1.0
+                    # Solo sugerir sumas muy buenas (<= 5% o <= $10,000)
+                    if pct_dif <= 0.05 or d_min <= 10000.0:
+                        dias_prom = sum(x["dias"] for x in comb) / len(comb)
+                        fechas_txt = " + ".join(dict.fromkeys([x["fecha"] for x in comb]))
+                        cands_rank.append({
+                            "es_suma": True,
+                            "facturas": [x["factura"] for x in comb],
+                            "factura": " + ".join([x["factura"] for x in comb]),
+                            "proveedor": comb[0]["proveedor"],
+                            "fecha": fechas_txt,
+                            "dias": int(round(dias_prom)),
+                            "total": round(s_tot, 2),
+                            "dif": round(d_min, 2),
+                            "score": (pct_dif * 100.0) + (dias_prom * 0.12) - 1.5,  # Bonus ligero por suma exacta
+                        })
+
+        # B) Buscar facturas individuales cercanas
         if not df_disp.empty:
             for _, r in df_disp.iterrows():
                 fn = str(r["Factura"]).strip()
@@ -1362,22 +1465,37 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
                 d_min = min(difs)
                 pct_dif = d_min / val_obj if val_obj > 0 else 1.0
                 if pct_dif <= 0.20 or d_min <= 50000.0:
-                    f_r = pd.to_datetime(r.get("Fecha"), errors="coerce")
-                    dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 15
+                    f_str = str(r.get("Fecha", "") or "s/f").strip()
+                    f_r = pd.to_datetime(f_str, dayfirst=True, errors="coerce")
+                    dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 99
                     cands_rank.append({
+                        "es_suma": False,
+                        "facturas": [fn],
                         "factura": fn,
-                        "proveedor": str(r.get("Proveedor", ""))[:28],
+                        "proveedor": str(r.get("Proveedor", ""))[:26],
+                        "fecha": f_str,
+                        "dias": int(dias),
                         "total": round(vt, 2),
-                        "neto": round(vn if vn > 0 else vt, 2),
                         "dif": round(d_min, 2),
-                        "score": (pct_dif * 100.0) + (dias * 0.15),
+                        "score": (pct_dif * 100.0) + (min(dias, 60) * 0.15),
                     })
-            cands_rank.sort(key=lambda x: x["score"])
+
+        cands_rank.sort(key=lambda x: x["score"])
+        # Deduplicar por conjunto de facturas y dejar top 4 (incluyendo mejores sumas + individuales)
+        vistos_c = set()
+        top_cands = []
+        for cr in cands_rank:
+            key_c = tuple(sorted(cr["facturas"]))
+            if key_c not in vistos_c:
+                vistos_c.add(key_c)
+                top_cands.append(cr)
+            if len(top_cands) >= 4:
+                break
 
         faltantes.append({
             "id": f"falt_{idx_c}_{int(round(val_obj))}",
             "valor": round(val_obj, 2),
-            "sugerencias": cands_rank[:3],
+            "sugerencias": top_cands,
         })
     return faltantes
 
@@ -1522,7 +1640,7 @@ def construir_asiento_triangulacion(agente_row, terceros_df, modo="triangulacion
     return pd.DataFrame(asiento), max(0.0, dif)
 
 
-def renderizar_visor_pdf_oficial(pdf_bytes, nombre_pdf="Factura_DIAN.pdf", key_prefix="pdf"):
+def renderizar_visor_pdf_oficial(pdf_bytes, nombre_pdf="Factura_DIAN.pdf", key_prefix="pdf", nit_receptor="", nit_emisor=""):
     if not pdf_bytes:
         st.info("📄 Esta factura aún no tiene PDF cargado en disco. Sube los PDFs en la Pestaña 1 para visualizar el documento oficial aquí.")
         return
@@ -1539,24 +1657,53 @@ def renderizar_visor_pdf_oficial(pdf_bytes, nombre_pdf="Factura_DIAN.pdf", key_p
             use_container_width=True,
         )
     if HAS_PYPDFIUM2:
-        cache_k = f"{nombre_pdf}_{len(pdf_bytes)}"
+        clave_manual = str(st.session_state.get(f"pwd_pdf_{key_prefix}", "") or "").strip()
+        cache_k = f"{nombre_pdf}_{len(pdf_bytes)}_{clave_manual}"
         imgs = _PDF_PNG_LRU.get(cache_k)
+        necesita_clave = False
+        err_ultimo = ""
         if imgs is None:
-            imgs = []
+            doc = None
             try:
                 doc = pdfium.PdfDocument(pdf_bytes)
-                for p_i in range(min(4, len(doc))):
-                    page = doc[p_i]
-                    pil_img = page.render(scale=1.6).to_pil()
-                    buf_png = io.BytesIO()
-                    pil_img.save(buf_png, format="PNG")
-                    imgs.append(buf_png.getvalue())
-                    pil_img.close()
-                doc.close()
-                _PDF_PNG_LRU[cache_k] = imgs
-                forzar_liberacion_ram()
-            except Exception as e_pdf:
-                st.warning(f"No se pudo renderizar vista previa de imagen ({e_pdf}); puedes descargarlo con el botón superior.")
+            except Exception as e_first:
+                err_ultimo = str(e_first)
+                # Intentar desbloquear directamente en PDFium (soporta AES-256) con todas las variantes de NIT receptor/emisor y clave manual
+                for pwd_try in generar_claves_pdf_colombia(nit_receptor=nit_receptor, nit_emisor=nit_emisor, clave_extra=clave_manual):
+                    try:
+                        doc = pdfium.PdfDocument(pdf_bytes, password=pwd_try)
+                        break
+                    except Exception as e_p:
+                        err_ultimo = str(e_p)
+                        doc = None
+                if doc is None and "password" in err_ultimo.lower():
+                    necesita_clave = True
+
+            if doc is not None:
+                imgs = []
+                try:
+                    for p_i in range(min(4, len(doc))):
+                        page = doc[p_i]
+                        pil_img = page.render(scale=1.6).to_pil()
+                        buf_png = io.BytesIO()
+                        pil_img.save(buf_png, format="PNG")
+                        imgs.append(buf_png.getvalue())
+                        pil_img.close()
+                    doc.close()
+                    _PDF_PNG_LRU[cache_k] = imgs
+                    forzar_liberacion_ram()
+                except Exception as e_rnd:
+                    st.warning(f"No se pudo renderizar vista previa de imagen ({e_rnd}); puedes descargarlo con el botón superior.")
+            elif necesita_clave:
+                st.warning("🔒 Este PDF viene protegido con una clave especial que no coincide con los NIT estándar.")
+                st.text_input(
+                    "🔑 Ingresa la clave de este PDF y presiona Enter para verlo:",
+                    key=f"pwd_pdf_{key_prefix}",
+                    type="password",
+                    placeholder="Ej. NIT con o sin dígito de verificación, o clave del proveedor",
+                )
+            else:
+                st.warning(f"No se pudo renderizar vista previa de imagen ({err_ultimo}); puedes descargarlo con el botón superior.")
         for idx_im, im_b in enumerate(imgs or [], 1):
             st.image(im_b, caption=f"{nombre_pdf} — Página {idx_im}", use_container_width=True)
     else:
@@ -2815,7 +2962,13 @@ try:
                         nit_receptor=empresa.get("nit", ""),
                     )
                     if pdf_b is not None:
-                        renderizar_visor_pdf_oficial(pdf_b, nom_pdf_esp or f"{fac_num_str}.pdf", key_prefix=f"h2_{r_idx}")
+                        renderizar_visor_pdf_oficial(
+                            pdf_b,
+                            nom_pdf_esp or f"{fac_num_str}.pdf",
+                            key_prefix=f"h2_{r_idx}",
+                            nit_receptor=empresa.get("nit", ""),
+                            nit_emisor=str(fac_sel.get("NIT Emisor", "") or ""),
+                        )
                     else:
                         st.info("📄 No se encontró un PDF vinculado automáticamente para esta factura.")
                         todos_pdfs_disp = sorted(set(pdf_store_unlocked.list_files() + pdf_store_raw.list_files()))
@@ -2927,7 +3080,7 @@ try:
                             if es_sug != es_sug_pass:
                                 continue
                             badge = "⭐ " if es_sug else ""
-                            lbl = f"{badge}{fn} — {str(r['Proveedor'])[:24]} (${r['Total']:,.2f})"
+                            lbl = f"{badge}{fn} ({str(r.get('Fecha', 's/f'))}) — {str(r['Proveedor'])[:22]} (${r['Total']:,.2f})"
                             cand_opts.append(lbl)
                             lbl_to_fac[lbl] = fn
 
@@ -2946,6 +3099,7 @@ try:
                             <h4 style="margin:0 0 6px 0;">🚢 {ag_row['Proveedor']}</h4>
                             <p style="margin:0; font-size:14px;">
                                 <b>Factura:</b> {ag_row['Factura']} ({ag_row['Comprobante Siigo']})<br>
+                                <b>Fecha Emisión:</b> 📅 {ag_row.get('Fecha', 's/f')}<br>
                                 <b>Total Cobro Agente:</b> <b>${ag_row['Total']:,.2f}</b><br>
                                 <b>Cuenta CxP:</b> <code>{ag_row['Cuenta Pasivo Especifica']}</code>
                             </p>
@@ -2980,7 +3134,8 @@ try:
                         df_res_terc = pd.DataFrame([
                             {
                                 "Factura Tercero": str(t.get("Factura", "")).strip(),
-                                "Proveedor": str(t.get("Proveedor", ""))[:32],
+                                "Fecha": str(t.get("Fecha", "") or "s/f").strip(),
+                                "Proveedor": str(t.get("Proveedor", ""))[:30],
                                 "NIT": str(t.get("NIT Emisor", "")).strip(),
                                 "Cuenta CxP (Cruce)": str(t.get("Cuenta Pasivo Especifica") or t.get("Cta Contrapartida") or CUENTA_CXP_AGENCIA_ADUANA).strip(),
                                 "Total Factura ($)": round(float(t.get("Total", 0.0) or 0.0), 2),
@@ -2990,80 +3145,99 @@ try:
                         ])
                         st.markdown(f"##### 🔗 Facturas de Terceros Seleccionadas para Cruce de CxP ({len(df_res_terc)}):")
                         st.dataframe(df_res_terc, use_container_width=True, hide_index=True)
-                    # Detectar facturas faltantes (valores sin IVA que no aparecieron) con sugerencias o envío a No Deducible
-                    nd_map = pq_act.setdefault("faltantes_nd_map", {})
+                    # Detectar facturas faltantes (valores sin IVA) con fechas, sumas del mismo tercero y RECORDATORIOS PARA EL PAGO (sin tocar la contabilización)
+                    rec_pago = pq_act.setdefault("recordatorios_pago", {})
                     faltantes_list = detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, pq_act.get("terceros_facs", []))
-                    # Limpiar del mapa ND cualquier faltante que ya fue cubierto al vincular una factura
                     ids_falt_act = {f_it["id"] for f_it in faltantes_list}
-                    for k_old in list(nd_map.keys()):
+                    for k_old in list(rec_pago.keys()):
                         if k_old not in ids_falt_act:
-                            nd_map.pop(k_old, None)
+                            rec_pago.pop(k_old, None)
 
                     if faltantes_list:
-                        st.markdown(f"##### ⚠️ Facturas Faltantes por Cruzar ({len(faltantes_list)} valor(es) sin factura exacta):")
+                        st.markdown(f"##### ⚠️ Facturas Faltantes por Cruzar ({len(faltantes_list)} valor(es) sin factura exacta — Agente 📅 {ag_row.get('Fecha', 's/f')}):")
                         for f_it in faltantes_list:
                             fid = f_it["id"]
                             fval = f_it["valor"]
                             sugs_f = f_it["sugerencias"]
-                            ya_en_nd = fid in nd_map
+                            marca_act = rec_pago.get(fid)
                             with st.container(border=True):
-                                cf1, cf2 = st.columns([1.4, 1.0])
+                                cf1, cf2 = st.columns([1.45, 1.0])
                                 with cf1:
-                                    if ya_en_nd:
-                                        st.markdown(f"🔴 **Valor sin factura: `${fval:,.2f}`** — *Enviado a No Deducible (`53950501`)*")
+                                    if marca_act:
+                                        est_lbl = marca_act.get("estado", "Recordatorio")
+                                        ic_est = "🔴" if "No Deducible" in est_lbl else "📌"
+                                        st.markdown(f"{ic_est} **Valor `${fval:,.2f}`** — *{est_lbl}* *(solo recordatorio para el pago, no altera el asiento)*")
                                     else:
-                                        st.markdown(f"🟠 **Falta factura por `${fval:,.2f}`** — ¿Es alguna de estas posibles facturas del lote?")
+                                        st.markdown(f"🟠 **Falta factura por `${fval:,.2f}`** — Posibles facturas o sumas del mismo tercero:")
                                         if sugs_f:
                                             for s_idx, sg in enumerate(sugs_f):
-                                                lbl_match_opt = next((l for l, fn in lbl_to_fac.items() if fn == sg["factura"]), None)
-                                                if lbl_match_opt:
-                                                    def _cb_vinc_sug(_k=k_ms_terc, _lbl=lbl_match_opt, _pq=pq_act, _fn=sg["factura"], _fid=fid):
+                                                facs_vinc = sg["facturas"]
+                                                lbls_vinc = [l for l, fn in lbl_to_fac.items() if fn in facs_vinc]
+                                                if lbls_vinc:
+                                                    dias_txt = f"±{sg['dias']}d" if sg["dias"] < 90 else "s/f"
+                                                    pref_ic = f"🧩 SUMA ({len(facs_vinc)} facs)" if sg.get("es_suma") else "➕ Vincular"
+
+                                                    def _cb_vinc_sug(_k=k_ms_terc, _lbls=lbls_vinc, _pq=pq_act, _fns=facs_vinc, _fid=fid):
                                                         cur_l = list(st.session_state.get(_k, []))
-                                                        if _lbl not in cur_l:
-                                                            cur_l.append(_lbl)
+                                                        for _l in _lbls:
+                                                            if _l not in cur_l:
+                                                                cur_l.append(_l)
                                                         st.session_state[_k] = cur_l
-                                                        if _fn not in _pq.get("terceros_facs", []):
-                                                            _pq.setdefault("terceros_facs", []).append(_fn)
-                                                        _pq.get("faltantes_nd_map", {}).pop(_fid, None)
-                                                        if _pq.get("modo") == "hoja2":
-                                                            _pq["modo"] = "triangulacion"
+                                                        for _fn in _fns:
+                                                            if _fn not in _pq.get("terceros_facs", []):
+                                                                _pq.setdefault("terceros_facs", []).append(_fn)
+                                                        _pq.get("recordatorios_pago", {}).pop(_fid, None)
 
                                                     st.button(
-                                                        f"➕ Vincular {sg['factura']} — {sg['proveedor']} (${sg['total']:,.2f} · Dif ${sg['dif']:,.2f})",
+                                                        f"{pref_ic} {sg['factura']} — {sg['proveedor']} | 📅 {sg['fecha']} ({dias_txt}) | ${sg['total']:,.2f} (Dif ${sg['dif']:,.2f})",
                                                         key=f"btn_vinc_{pq_id}_{fid}_{s_idx}",
                                                         disabled=es_val,
                                                         use_container_width=True,
                                                         on_click=_cb_vinc_sug,
                                                     )
                                         else:
-                                            st.caption("No se encontró ninguna factura parecida en el lote actual.")
+                                            st.caption("No se encontró ninguna factura ni suma del mismo tercero cercana en el lote.")
                                 with cf2:
-                                    if not ya_en_nd:
-                                        def _cb_send_nd(_pq=pq_act, _fid=fid, _v=fval):
-                                            _pq.setdefault("faltantes_nd_map", {})[_fid] = _v
-                                            if _pq.get("modo") == "hoja2":
-                                                _pq["modo"] = "triangulacion"
+                                    if not marca_act:
+                                        def _cb_mark_rec(_pq=pq_act, _fid=fid, _v=fval, _est="", _emp=empresa):
+                                            _pq.setdefault("recordatorios_pago", {})[_fid] = {"valor": _v, "estado": _est}
+                                            guardar_estado_en_disco(_emp)
 
                                         st.button(
-                                            f"🔴 No está → Mandar ${fval:,.2f} a No Deducible (53950501)",
-                                            key=f"btn_nd_{pq_id}_{fid}",
+                                            f"📌 Dejar Para Cruzar (${fval:,.2f}) — Recordatorio Pago",
+                                            key=f"btn_rec_cr_{pq_id}_{fid}",
                                             disabled=es_val,
                                             use_container_width=True,
-                                            on_click=_cb_send_nd,
+                                            on_click=_cb_mark_rec,
+                                            kwargs={"_est": "Pendiente Para Cruzar"},
+                                        )
+                                        st.button(
+                                            f"🔴 Marcar No Deducible (${fval:,.2f}) — Recordatorio Pago",
+                                            key=f"btn_rec_nd_{pq_id}_{fid}",
+                                            disabled=es_val,
+                                            use_container_width=True,
+                                            on_click=_cb_mark_rec,
+                                            kwargs={"_est": "No Deducible (Sin Soporte)"},
                                         )
                                     else:
-                                        def _cb_undo_nd(_pq=pq_act, _fid=fid):
-                                            _pq.get("faltantes_nd_map", {}).pop(_fid, None)
+                                        def _cb_unmark_rec(_pq=pq_act, _fid=fid, _emp=empresa):
+                                            _pq.get("recordatorios_pago", {}).pop(_fid, None)
+                                            guardar_estado_en_disco(_emp)
 
                                         st.button(
-                                            "↩️ Quitar de No Deducible",
-                                            key=f"btn_undond_{pq_id}_{fid}",
+                                            "↩️ Quitar Recordatorio",
+                                            key=f"btn_unrec_{pq_id}_{fid}",
                                             disabled=es_val,
                                             use_container_width=True,
-                                            on_click=_cb_undo_nd,
+                                            on_click=_cb_unmark_rec,
                                         )
 
-                    total_falt_nd = round(sum(float(v) for v in nd_map.values()), 2)
+                    # Mostrar resumen consolidado de Recordatorios para el Pago (informativo, fuera del asiento contable)
+                    if rec_pago:
+                        tot_rec_p = sum(float(v.get("valor", 0.0)) for v in rec_pago.values())
+                        res_items_txt = " · ".join([f"**${float(v['valor']):,.2f}** ({v['estado']})" for v in rec_pago.values()])
+                        st.info(f"🔔 **Recordatorio para el Pago (NO incluido en la contabilización):** {res_items_txt} — **Total marcado:** `${tot_rec_p:,.2f}`")
+
                     modo_act = pq_act.get("modo", "triangulacion")
 
                     # Los 3 botones claros de tratamiento
@@ -3082,7 +3256,8 @@ try:
                             pq_act["modo"] = "no_deducible"
                             st.rerun()
 
-                    df_as_pq, dif_pq = construir_asiento_triangulacion(ag_row, df_terc_sel, modo=modo_act, faltantes_nd=total_falt_nd)
+                    # Nota: faltantes_nd=0.0 intencionalmente para que los recordatorios de pago NO se metan en la contabilización
+                    df_as_pq, dif_pq = construir_asiento_triangulacion(ag_row, df_terc_sel, modo=modo_act, faltantes_nd=0.0)
                     st.dataframe(df_as_pq, use_container_width=True, hide_index=True)
 
                     sd_p = float(df_as_pq["Débito ($)"].sum())
