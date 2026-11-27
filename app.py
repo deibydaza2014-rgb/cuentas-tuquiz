@@ -2464,20 +2464,27 @@ try:
                     cur_idx_sel = df_h2_list.index[0]
                 pos_def = list(df_h2_list.index).index(cur_idx_sel)
 
+                # Sincronizar el selectbox antes de instanciarlo si se navegó con Ant., Sig. o Aprobar y Pasar a Siguiente
+                if st.session_state.pop("_h2_nav_sync", False) or st.session_state.get("sel_fac_h2_v2") not in etiquetas:
+                    st.session_state["sel_fac_h2_v2"] = etiquetas[pos_def]
+
                 c_nav1, c_nav2, c_nav3 = st.columns([3.5, 0.7, 0.7])
                 with c_nav1:
-                    sel_etq = st.selectbox("Selecciona la factura a revisar y editar:", etiquetas, index=pos_def, key="sel_fac_h2_v2")
+                    sel_etq = st.selectbox("Selecciona la factura a revisar y editar:", etiquetas, key="sel_fac_h2_v2")
                     r_idx = etq_to_idx[sel_etq]
                     st.session_state["h2_idx_actual"] = r_idx
+                    pos_def = list(df_h2_list.index).index(r_idx)
                 with c_nav2:
                     st.write("")
                     if st.button("⬅️ Ant.", use_container_width=True, disabled=(pos_def == 0)):
                         st.session_state["h2_idx_actual"] = list(df_h2_list.index)[pos_def - 1]
+                        st.session_state["_h2_nav_sync"] = True
                         st.rerun()
                 with c_nav3:
                     st.write("")
                     if st.button("Sig. ➡️", use_container_width=True, disabled=(pos_def >= len(df_h2_list) - 1)):
                         st.session_state["h2_idx_actual"] = list(df_h2_list.index)[pos_def + 1]
+                        st.session_state["_h2_nav_sync"] = True
                         st.rerun()
 
                 fac_sel = df_p.loc[r_idx]
@@ -2703,6 +2710,7 @@ try:
                             guardar_estado_en_disco(empresa)
                             if avanzar and pos_def < len(df_h2_list) - 1:
                                 st.session_state["h2_idx_actual"] = list(df_h2_list.index)[pos_def + 1]
+                                st.session_state["_h2_nav_sync"] = True
 
                         ca1, ca2 = st.columns(2)
                         with ca1:
