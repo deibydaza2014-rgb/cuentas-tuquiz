@@ -778,6 +778,9 @@ def normalizar_df_procesado(df):
         "IVA 5%": 0.0,
         "INC / Otros Impuestos": 0.0,
         "IVA Importación": 0.0,
+        "Gastos No Deducibles": 0.0,
+        "Cta No Deducible": "53950501",
+        "Cuentas Adicionales JSON": "[]",
         "ReteFuente": 0.0,
         "ReteICA": 0.0,
         "ReteIVA": 0.0,
@@ -793,7 +796,7 @@ def normalizar_df_procesado(df):
     for bcol in ["Contabilizar", "No Contabilizar", "Aprobada Hoja 2", "Ya Registrada", "Editada Manualmente", "Impuestos Asumidos", "Es Aduanera", "Es Agente Importación"]:
         df[bcol] = df[bcol].fillna(defaults[bcol]).astype(bool)
 
-    for ncol in ["Base", "IVA", "IVA 5%", "INC / Otros Impuestos", "IVA Importación", "ReteFuente", "ReteICA", "ReteIVA", "Total", "Neto a Pagar"]:
+    for ncol in ["Base", "IVA", "IVA 5%", "INC / Otros Impuestos", "IVA Importación", "Gastos No Deducibles", "ReteFuente", "ReteICA", "ReteIVA", "Total", "Neto a Pagar"]:
         df[ncol] = pd.to_numeric(df[ncol], errors="coerce").fillna(0.0).round(2)
 
     df["Consecutivo"] = pd.to_numeric(df["Consecutivo"], errors="coerce").fillna(680).astype(int)
@@ -865,6 +868,37 @@ def obtener_asiento_contable_hoja2(fac_sel):
             "Crédito ($)": iva_imp if es_nc else 0.0,
         })
 
+    gasto_nd = round(float(fac_sel.get("Gastos No Deducibles", 0.0) or 0.0), 2)
+    cta_nd = str(fac_sel.get("Cta No Deducible") or CUENTA_NO_DEDUCIBLE).strip()
+    if gasto_nd > 0:
+        filas.append({
+            "Código Cuenta": cta_nd,
+            "Descripción de la Cuenta": f"Gastos No Deducibles Fac {fac_s}",
+            "Tercero / NIT": nit_s,
+            "Débito ($)": 0.0 if es_nc else gasto_nd,
+            "Crédito ($)": gasto_nd if es_nc else 0.0,
+        })
+
+    sum_ctas_extra = 0.0
+    try:
+        ctas_extra = json.loads(str(fac_sel.get("Cuentas Adicionales JSON") or "[]"))
+    except Exception:
+        ctas_extra = []
+    if isinstance(ctas_extra, list):
+        for ce in ctas_extra:
+            val_ce = round(float(ce.get("valor", 0.0) or 0.0), 2)
+            cta_ce = str(ce.get("cuenta", "") or "").strip()
+            desc_ce = str(ce.get("descripcion", "") or f"Concepto Adicional Fac {fac_s}").strip()
+            if val_ce > 0 and cta_ce:
+                filas.append({
+                    "Código Cuenta": cta_ce,
+                    "Descripción de la Cuenta": desc_ce,
+                    "Tercero / NIT": nit_s,
+                    "Débito ($)": 0.0 if es_nc else val_ce,
+                    "Crédito ($)": val_ce if es_nc else 0.0,
+                })
+                sum_ctas_extra += val_ce
+
     # 3. Retenciones Asumidas vs Ordinarias
     tot_ret = round(rfte + rica, 2)
     if asume_ret and tot_ret > 0:
@@ -903,9 +937,9 @@ def obtener_asiento_contable_hoja2(fac_sel):
 
     # 4. Cuenta por Pagar
     if asume_ret:
-        saldo_cxp = round(base + inc + iva_19 + iva_5 + iva_imp - riva, 2)
+        saldo_cxp = round(base + inc + iva_19 + iva_5 + iva_imp + gasto_nd + sum_ctas_extra - riva, 2)
     else:
-        saldo_cxp = round(base + inc + iva_19 + iva_5 + iva_imp - rfte - rica - riva, 2)
+        saldo_cxp = round(base + inc + iva_19 + iva_5 + iva_imp + gasto_nd + sum_ctas_extra - rfte - rica - riva, 2)
 
     filas.append({
         "Código Cuenta": cta_c,
@@ -1261,6 +1295,51 @@ def generar_excel_siigo_3_hojas(df_activo, asientos_triang_map):
                 "Factura Ref": fn_item, "Origen": "📄 Causación Hoja 2"
             })
 
+        gasto_nd = round(float(item.get("Gastos No Deducibles", 0.0) or 0.0), 2)
+        cta_nd = str(item.get("Cta No Deducible") or CUENTA_NO_DEDUCIBLE).strip()
+        if gasto_nd > 0:
+            ws_interfaz.append([
+                f"=matriz_captura!A{r}", f"=matriz_captura!B{r}", f"=matriz_captura!C{r}", "COP", 1,
+                cta_nd, f"=matriz_captura!D{r}", 0, "", "", "", "", "", "", "", "", "", "", "",
+                f'="Gastos No Deducibles Fac " & matriz_captura!E{r} & "-" & matriz_captura!F{r}', "",
+                f'=IF(matriz_captura!H{r}="Devolucion Compra", 0, {gasto_nd})',
+                f'=IF(matriz_captura!H{r}="Devolucion Compra", {gasto_nd}, 0)',
+                "", 0.0, 0.0, ""
+            ])
+            prev_interfaz.append({
+                "Tipo": t_comp, "Consecutivo": cons, "Fecha": f_str, "Cuenta": cta_nd,
+                "Tercero NIT": nit_clean, "Cód Imp": "", "Descripción": f"Gastos No Deducibles Fac {fn_item}",
+                "Débito ($)": 0.0 if es_nc else gasto_nd, "Crédito ($)": gasto_nd if es_nc else 0.0,
+                "Factura Ref": fn_item, "Origen": "📄 Causación Hoja 2"
+            })
+
+        sum_extra_sii = 0.0
+        try:
+            ctas_ex_sii = json.loads(str(item.get("Cuentas Adicionales JSON") or "[]"))
+        except Exception:
+            ctas_ex_sii = []
+        if isinstance(ctas_ex_sii, list):
+            for ce in ctas_ex_sii:
+                v_ce = round(float(ce.get("valor", 0.0) or 0.0), 2)
+                c_ce = str(ce.get("cuenta", "") or "").strip()
+                d_ce = str(ce.get("descripcion", "") or f"Concepto Adicional Fac {fn_item}").strip()[:50]
+                if v_ce > 0 and c_ce:
+                    ws_interfaz.append([
+                        f"=matriz_captura!A{r}", f"=matriz_captura!B{r}", f"=matriz_captura!C{r}", "COP", 1,
+                        c_ce, f"=matriz_captura!D{r}", 0, "", "", "", "", "", "", "", "", "", "", "",
+                        d_ce, "",
+                        f'=IF(matriz_captura!H{r}="Devolucion Compra", 0, {v_ce})',
+                        f'=IF(matriz_captura!H{r}="Devolucion Compra", {v_ce}, 0)',
+                        "", v_ce, 0.0, ""
+                    ])
+                    prev_interfaz.append({
+                        "Tipo": t_comp, "Consecutivo": cons, "Fecha": f_str, "Cuenta": c_ce,
+                        "Tercero NIT": nit_clean, "Cód Imp": "", "Descripción": d_ce,
+                        "Débito ($)": 0.0 if es_nc else v_ce, "Crédito ($)": v_ce if es_nc else 0.0,
+                        "Factura Ref": fn_item, "Origen": "📄 Causación Hoja 2"
+                    })
+                    sum_extra_sii += v_ce
+
         if asume_ret and round(rfte + rica, 2) > 0:
             tot_r = round(rfte + rica, 2)
             ws_interfaz.append([
@@ -1328,15 +1407,16 @@ def generar_excel_siigo_3_hojas(df_activo, asientos_triang_map):
                 "Factura Ref": fn_item, "Origen": "📄 Causación Hoja 2"
             })
 
-        ext_imp = f" + {iva_imp}" if iva_imp > 0 else ""
+        extras_sum_val = round(iva_imp + gasto_nd + sum_extra_sii, 2)
+        ext_imp = f" + {extras_sum_val}" if extras_sum_val > 0 else ""
         if asume_ret:
             f_deb = f'=IF(matriz_captura!H{r}="Devolucion Compra", matriz_captura!J{r} + matriz_captura!K{r}{ext_imp} - matriz_captura!N{r}, 0)'
             f_cre = f'=IF(matriz_captura!H{r}="Devolucion Compra", 0, matriz_captura!J{r} + matriz_captura!K{r}{ext_imp} - matriz_captura!N{r})'
-            cxp_num = round(base + iva + iva_imp - riva, 2)
+            cxp_num = round(base + iva + extras_sum_val - riva, 2)
         else:
             f_deb = f'=IF(matriz_captura!H{r}="Devolucion Compra", matriz_captura!J{r} + matriz_captura!K{r}{ext_imp} - matriz_captura!L{r} - matriz_captura!M{r} - matriz_captura!N{r}, 0)'
             f_cre = f'=IF(matriz_captura!H{r}="Devolucion Compra", 0, matriz_captura!J{r} + matriz_captura!K{r}{ext_imp} - matriz_captura!L{r} - matriz_captura!M{r} - matriz_captura!N{r})'
-            cxp_num = round(base + iva + iva_imp - rfte - rica - riva, 2)
+            cxp_num = round(base + iva + extras_sum_val - rfte - rica - riva, 2)
 
         ws_interfaz.append([
             f"=matriz_captura!A{r}", f"=matriz_captura!B{r}", f"=matriz_captura!C{r}", "COP", 1,
@@ -2046,7 +2126,7 @@ try:
                     sc = float(pd.to_numeric(df_asiento["Crédito ($)"], errors="coerce").fillna(0.0).sum())
                     st.caption(f"**Total Débito:** `${sd:,.2f}` | **Total Crédito:** `${sc:,.2f}` | **Diferencia:** `${abs(sd - sc):,.2f}`")
 
-                    # PANEL DE EDICION DE REGIMEN, CUENTAS, RETENCIONES Y ASUMIDOS
+                    # PANEL DE EDICION DE REGIMEN, CUENTAS, RETENCIONES, IVA IMPORTACION, NO DEDUCIBLES Y OTRAS CUENTAS
                     with st.expander("✏️ Editar Régimen, Cuentas PUC, Retenciones e Impuestos Asumidos", expanded=True):
                         c_e1, c_e2 = st.columns(2)
                         with c_e1:
@@ -2059,9 +2139,8 @@ try:
                             n_cta_iva = st.text_input("Cuenta IVA (24081001 / 24081501):", value=str(fac_sel["Cta IVA"]), key=f"civa_h2_{r_idx}")
                             n_asume = st.checkbox("🛡️ Impuestos Asumidos (Llevar ReteFuente y ReteICA a 53152001)", value=bool(fac_sel["Impuestos Asumidos"]), key=f"asu_h2_{r_idx}")
                         with c_e2:
-                            n_base = st.number_input("Base Gravable ($):", value=float(fac_sel["Base"]), step=1000.0, key=f"b_h2_{r_idx}")
+                            n_base = st.number_input("Base Gravable Principal ($):", value=float(fac_sel["Base"]), step=1000.0, key=f"b_h2_{r_idx}")
                             n_iva = st.number_input("IVA Descontable ($):", value=float(fac_sel["IVA"]), step=100.0, key=f"i_h2_{r_idx}")
-                            n_iva_imp = st.number_input("IVA de Importación 240835 ($):", value=float(fac_sel["IVA Importación"]), step=1000.0, key=f"iimp_h2_{r_idx}")
                             n_rfte = st.number_input("ReteFuente ($):", value=float(fac_sel["ReteFuente"]), step=100.0, key=f"rf_h2_{r_idx}")
                             n_rica = st.number_input("ReteICA ($):", value=float(fac_sel["ReteICA"]), step=100.0, key=f"ri_h2_{r_idx}")
                             c_rcta1, c_rcta2 = st.columns(2)
@@ -2070,26 +2149,136 @@ try:
                             with c_rcta2:
                                 n_cta_ri = st.text_input("Cta ReteICA:", value=str(fac_sel["Cta ReteICA"] or "23680505"), key=f"cri_h2_{r_idx}")
 
+                        # BOTONES RAPIDOS PARA AGREGAR APARTADOS ADICIONALES A ESTA FACTURA
+                        st.markdown("##### ➕ Agregar Conceptos Adicionales a esta Factura:")
+                        k_show_ivaimp = f"show_ivaimp_{r_idx}"
+                        k_show_nd = f"show_nd_{r_idx}"
+                        k_extra_list = f"extra_ctas_{r_idx}"
+
+                        if k_show_ivaimp not in st.session_state:
+                            st.session_state[k_show_ivaimp] = float(fac_sel.get("IVA Importación", 0.0) or 0.0) > 0
+                        if k_show_nd not in st.session_state:
+                            st.session_state[k_show_nd] = float(fac_sel.get("Gastos No Deducibles", 0.0) or 0.0) > 0
+                        if k_extra_list not in st.session_state:
+                            try:
+                                st.session_state[k_extra_list] = json.loads(str(fac_sel.get("Cuentas Adicionales JSON") or "[]"))
+                            except Exception:
+                                st.session_state[k_extra_list] = []
+
+                        cb_add1, cb_add2, cb_add3 = st.columns(3)
+                        with cb_add1:
+                            if st.button("🚢 + IVA de Importación", key=f"btn_add_ivaimp_{r_idx}", use_container_width=True):
+                                st.session_state[k_show_ivaimp] = True
+                                st.rerun()
+                        with cb_add2:
+                            if st.button("🔴 + Gastos No Deducibles", key=f"btn_add_nd_{r_idx}", use_container_width=True):
+                                st.session_state[k_show_nd] = True
+                                st.rerun()
+                        with cb_add3:
+                            if st.button("➕ Agregar Otra Cuenta", key=f"btn_add_cta_extra_{r_idx}", use_container_width=True, help="Úsalo cuando la factura incluye dos o más conceptos diferentes con cuentas PUC distintas."):
+                                st.session_state[k_extra_list].append({"cuenta": "51959501", "descripcion": "Segundo concepto factura", "valor": 0.0})
+                                st.rerun()
+
+                        # 1) Apartado IVA de Importación (240835)
+                        n_iva_imp = float(fac_sel.get("IVA Importación", 0.0) or 0.0)
+                        n_cta_ivaimp = str(fac_sel.get("Cta IVA Importación") or "240835").strip()
+                        if st.session_state.get(k_show_ivaimp, False):
+                            st.markdown("<div style='background:#f0f9ff; border:1px solid #7dd3fc; border-radius:8px; padding:8px 12px; margin:6px 0;'><b>🚢 Apartado: IVA de Importación</b></div>", unsafe_allow_html=True)
+                            ci1, ci2, ci3 = st.columns([1.2, 1.5, 0.5])
+                            with ci1:
+                                n_cta_ivaimp = st.text_input("Cuenta IVA Imp.:", value=n_cta_ivaimp, key=f"cta_iimp_{r_idx}")
+                            with ci2:
+                                n_iva_imp = st.number_input("Valor IVA de Importación ($):", value=n_iva_imp, step=1000.0, key=f"val_iimp_{r_idx}")
+                            with ci3:
+                                st.write("")
+                                if st.button("🗑️", key=f"del_iimp_{r_idx}", help="Quitar IVA de Importación"):
+                                    st.session_state[k_show_ivaimp] = False
+                                    df_p.at[r_idx, "IVA Importación"] = 0.0
+                                    st.session_state["df_procesado"] = df_p
+                                    st.rerun()
+                        else:
+                            n_iva_imp = 0.0
+
+                        # 2) Apartado Gastos No Deducibles (53950501)
+                        n_gasto_nd = float(fac_sel.get("Gastos No Deducibles", 0.0) or 0.0)
+                        n_cta_nd = str(fac_sel.get("Cta No Deducible") or CUENTA_NO_DEDUCIBLE).strip()
+                        if st.session_state.get(k_show_nd, False):
+                            st.markdown("<div style='background:#fff1f2; border:1px solid #fda4af; border-radius:8px; padding:8px 12px; margin:6px 0;'><b>🔴 Apartado: Gastos No Deducibles</b></div>", unsafe_allow_html=True)
+                            cnd1, cnd2, cnd3 = st.columns([1.2, 1.5, 0.5])
+                            with cnd1:
+                                n_cta_nd = st.text_input("Cuenta No Deducible:", value=n_cta_nd, key=f"cta_nd_{r_idx}")
+                            with cnd2:
+                                n_gasto_nd = st.number_input("Valor Gasto No Deducible ($):", value=n_gasto_nd, step=1000.0, key=f"val_nd_{r_idx}")
+                            with cnd3:
+                                st.write("")
+                                if st.button("🗑️", key=f"del_nd_{r_idx}", help="Quitar Gastos No Deducibles"):
+                                    st.session_state[k_show_nd] = False
+                                    df_p.at[r_idx, "Gastos No Deducibles"] = 0.0
+                                    st.session_state["df_procesado"] = df_p
+                                    st.rerun()
+                        else:
+                            n_gasto_nd = 0.0
+
+                        # 3) Apartado Otras Cuentas Contables (2 o más conceptos diferentes en la misma factura)
+                        extra_ctas_actuales = []
+                        if st.session_state.get(k_extra_list):
+                            st.markdown("<div style='background:#f0fdf4; border:1px solid #86efac; border-radius:8px; padding:8px 12px; margin:6px 0;'><b>➕ Cuentas Adicionales (Otros Conceptos en la misma Factura)</b></div>", unsafe_allow_html=True)
+                            idx_a_eliminar = None
+                            for i_ex, item_ex in enumerate(st.session_state[k_extra_list]):
+                                cex1, cex2, cex3, cex4 = st.columns([1.0, 1.4, 1.1, 0.4])
+                                with cex1:
+                                    c_val_ex = st.text_input(f"Cuenta #{i_ex+2}:", value=str(item_ex.get("cuenta", "51959501")), key=f"ex_c_{r_idx}_{i_ex}")
+                                with cex2:
+                                    d_val_ex = st.text_input(f"Concepto #{i_ex+2}:", value=str(item_ex.get("descripcion", "Otro concepto")), key=f"ex_d_{r_idx}_{i_ex}")
+                                with cex3:
+                                    v_val_ex = st.number_input(f"Valor #{i_ex+2} ($):", value=float(item_ex.get("valor", 0.0) or 0.0), step=1000.0, key=f"ex_v_{r_idx}_{i_ex}")
+                                with cex4:
+                                    st.write("")
+                                    if st.button("🗑️", key=f"ex_del_{r_idx}_{i_ex}", help="Eliminar esta cuenta adicional"):
+                                        idx_a_eliminar = i_ex
+                                extra_ctas_actuales.append({"cuenta": c_val_ex.strip(), "descripcion": d_val_ex.strip(), "valor": round(float(v_val_ex), 2)})
+                            if idx_a_eliminar is not None:
+                                st.session_state[k_extra_list].pop(idx_a_eliminar)
+                                st.rerun()
+
+                        descontar_de_base = False
+                        sum_extras_tot = round(n_iva_imp + n_gasto_nd + sum(x["valor"] for x in extra_ctas_actuales), 2)
+                        if sum_extras_tot > 0:
+                            descontar_de_base = st.checkbox(
+                                f"✂️ Descontar automáticamente ${sum_extras_tot:,.2f} de la Base Principal al guardar (para mantener intacto el Total original de la factura DIAN)",
+                                value=False,
+                                key=f"chk_desc_base_{r_idx}",
+                                help="Actívalo si la Base Principal actual incluye esos valores y quieres separarlos sin que cambie el Total de la factura."
+                            )
+
                         def _guardar_h2(avanzar=False):
                             df_loc = st.session_state["df_procesado"]
+                            sum_ex_val = round(sum(x["valor"] for x in extra_ctas_actuales if x["valor"] > 0 and x["cuenta"]), 2)
+                            base_final = round(max(0.0, n_base - (n_iva_imp + n_gasto_nd + sum_ex_val)), 2) if descontar_de_base else round(n_base, 2)
+                            tot_final = round(base_final + n_iva + n_iva_imp + n_gasto_nd + sum_ex_val, 2)
                             df_loc.at[r_idx, "Régimen Fiscal Emisor"] = n_reg.split()[0]
                             df_loc.at[r_idx, "Cta Principal"] = n_cta_p.strip()
                             df_loc.at[r_idx, "Cta Contrapartida"] = n_cta_c.strip()
                             df_loc.at[r_idx, "Cuenta Pasivo Especifica"] = n_cta_c.strip()
                             df_loc.at[r_idx, "Cta IVA"] = n_cta_iva.strip()
-                            df_loc.at[r_idx, "Base"] = round(n_base, 2)
+                            df_loc.at[r_idx, "Base"] = base_final
                             df_loc.at[r_idx, "IVA"] = round(n_iva, 2)
                             df_loc.at[r_idx, "IVA Importación"] = round(n_iva_imp, 2)
+                            df_loc.at[r_idx, "Cta IVA Importación"] = n_cta_ivaimp.strip() or "240835"
+                            df_loc.at[r_idx, "Gastos No Deducibles"] = round(n_gasto_nd, 2)
+                            df_loc.at[r_idx, "Cta No Deducible"] = n_cta_nd.strip() or CUENTA_NO_DEDUCIBLE
+                            df_loc.at[r_idx, "Cuentas Adicionales JSON"] = json.dumps(extra_ctas_actuales, ensure_ascii=False)
                             df_loc.at[r_idx, "ReteFuente"] = round(n_rfte, 2)
                             df_loc.at[r_idx, "ReteICA"] = round(n_rica, 2)
                             df_loc.at[r_idx, "Cta ReteFuente"] = n_cta_rf.strip()
                             df_loc.at[r_idx, "Cta ReteICA"] = n_cta_ri.strip()
                             df_loc.at[r_idx, "Impuestos Asumidos"] = bool(n_asume)
-                            df_loc.at[r_idx, "Total"] = round(n_base + n_iva + n_iva_imp, 2)
-                            df_loc.at[r_idx, "Neto a Pagar"] = round(n_base + n_iva + n_iva_imp if n_asume else (n_base + n_iva + n_iva_imp - n_rfte - n_rica), 2)
+                            df_loc.at[r_idx, "Total"] = tot_final
+                            df_loc.at[r_idx, "Neto a Pagar"] = round(tot_final if n_asume else (tot_final - n_rfte - n_rica), 2)
                             df_loc.at[r_idx, "Editada Manualmente"] = True
                             df_loc.at[r_idx, "Aprobada Hoja 2"] = True
                             st.session_state["df_procesado"] = df_loc
+                            st.session_state[k_extra_list] = extra_ctas_actuales
                             guardar_regla_aprendizaje(empresa, df_loc.at[r_idx, "NIT Emisor"], n_cta_p, n_cta_c, n_cta_iva, n_reg.split()[0], n_asume)
                             st.session_state.pop("_siigo_cache_sig", None)
                             guardar_estado_en_disco(empresa)
