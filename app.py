@@ -157,6 +157,35 @@ CODIGOS_IMPUESTO_SIIGO = {
     "24950103": 16,   # Impoconsumo 8%
 }
 
+
+CATALOGO_RETEFUENTE_SIIGO = [
+    ("", "Sin ReteFuente (0%)", 0.0),
+    ("23654001", "23654001 — Compras Generales (2.5%)", 0.025),
+    ("23652503", "23652503 — Servicios Generales / Agenciamiento (4%)", 0.04),
+    ("23652505", "23652505 — Transporte de Carga (1%)", 0.01),
+    ("23654004", "23654004 — Hoteles / Compras No Declarante (3.5%)", 0.035),
+    ("23652501", "23652501 — Servicios No Declarante (6%)", 0.06),
+    ("23657001", "23657001 — Contratos / Construcción (2%)", 0.02),
+    ("23653502", "23653502 — Rendimientos / Otros (7%)", 0.07),
+    ("23652001", "23652001 — Honorarios Persona Natural (10%)", 0.10),
+    ("23651501", "23651501 — Honorarios Persona Jurídica (11%)", 0.11),
+    ("23654006", "23654006 — Combustibles (0.1%)", 0.001),
+]
+
+CATALOGO_RETEICA_SIIGO = [
+    ("", "Sin ReteICA (0‰)", 0.0),
+    ("23680505", "23680505 — Servicios Generales / Aduanas (9.66‰ / 0.966%)", 0.00966),
+    ("23680501", "23680501 — Compras / Comercio (11.04‰ / 1.104%)", 0.01104),
+    ("23680513", "23680513 — Transporte / Industria (4.14‰ / 0.414%)", 0.00414),
+    ("23680511", "23680511 — Actividades (6.9‰ / 0.69%)", 0.0069),
+    ("23680509", "23680509 — Actividades (7‰ / 0.70%)", 0.007),
+    ("23680507", "23680507 — Actividades (8‰ / 0.80%)", 0.008),
+    ("23680503", "23680503 — Servicios Profesionales (13.8‰ / 1.38%)", 0.0138),
+]
+
+TASA_POR_CTA_RFTE = {c: (lbl, rate) for c, lbl, rate in CATALOGO_RETEFUENTE_SIIGO}
+TASA_POR_CTA_RICA = {c: (lbl, rate) for c, lbl, rate in CATALOGO_RETEICA_SIIGO}
+
 COMPROBANTES_SIIGO_OFICIAL = [
     "1 - Ajustes contables", "2 - Depreciación", "3 - Costeo", "4 - Diferidos",
     "5 - Legalización de viaticos", "6 - Legalización de Caja menores",
@@ -911,17 +940,21 @@ def obtener_asiento_contable_hoja2(fac_sel):
         })
 
     if rfte > 0:
+        _rf_pct = TASA_POR_CTA_RFTE.get(cta_rf, ("", 0.0))[1] * 100
+        _rf_tag = f" ({_rf_pct:g}%)" if _rf_pct > 0 else ""
         filas.append({
             "Código Cuenta": cta_rf or "23652503",
-            "Descripción de la Cuenta": f"ReteFuente Practicada Fac {fac_s}",
+            "Descripción de la Cuenta": f"ReteFuente{_rf_tag} Fac {fac_s}",
             "Tercero / NIT": nit_s,
             "Débito ($)": rfte if es_nc else 0.0,
             "Crédito ($)": 0.0 if es_nc else rfte,
         })
     if rica > 0:
+        _ri_mil = TASA_POR_CTA_RICA.get(cta_ri, ("", 0.0))[1] * 1000
+        _ri_tag = f" ({_ri_mil:g}‰)" if _ri_mil > 0 else ""
         filas.append({
             "Código Cuenta": cta_ri or "23680505",
-            "Descripción de la Cuenta": f"ReteICA Practicado Fac {fac_s}",
+            "Descripción de la Cuenta": f"ReteICA{_ri_tag} Fac {fac_s}",
             "Tercero / NIT": nit_s,
             "Débito ($)": rica if es_nc else 0.0,
             "Crédito ($)": 0.0 if es_nc else rica,
@@ -2141,13 +2174,49 @@ try:
                         with c_e2:
                             n_base = st.number_input("Base Gravable Principal ($):", value=float(fac_sel["Base"]), step=1000.0, key=f"b_h2_{r_idx}")
                             n_iva = st.number_input("IVA Descontable ($):", value=float(fac_sel["IVA"]), step=100.0, key=f"i_h2_{r_idx}")
-                            n_rfte = st.number_input("ReteFuente ($):", value=float(fac_sel["ReteFuente"]), step=100.0, key=f"rf_h2_{r_idx}")
-                            n_rica = st.number_input("ReteICA ($):", value=float(fac_sel["ReteICA"]), step=100.0, key=f"ri_h2_{r_idx}")
-                            c_rcta1, c_rcta2 = st.columns(2)
-                            with c_rcta1:
-                                n_cta_rf = st.text_input("Cta ReteFuente:", value=str(fac_sel["Cta ReteFuente"] or "23652503"), key=f"crf_h2_{r_idx}")
-                            with c_rcta2:
-                                n_cta_ri = st.text_input("Cta ReteICA:", value=str(fac_sel["Cta ReteICA"] or "23680505"), key=f"cri_h2_{r_idx}")
+
+                            # Selector inteligente de ReteFuente con porcentaje automático según la cuenta
+                            rf_codes = [c for c, _, _ in CATALOGO_RETEFUENTE_SIIGO]
+                            rf_labels = [lbl for _, lbl, _ in CATALOGO_RETEFUENTE_SIIGO]
+                            cur_rf_c = str(fac_sel.get("Cta ReteFuente") or "").strip()
+                            if float(fac_sel.get("ReteFuente", 0.0) or 0.0) <= 0 and cur_rf_c not in rf_codes:
+                                cur_rf_c = ""
+                            idx_rf_def = rf_codes.index(cur_rf_c) if cur_rf_c in rf_codes else 0
+                            sel_rf_lbl = st.selectbox("Cuenta ReteFuente (muestra % automático):", rf_labels, index=idx_rf_def, key=f"sel_crf_h2_{r_idx}")
+                            idx_rf_sel = rf_labels.index(sel_rf_lbl)
+                            n_cta_rf, _, tasa_rf = CATALOGO_RETEFUENTE_SIIGO[idx_rf_sel]
+
+                            # Selector inteligente de ReteICA con tarifa automática según la cuenta
+                            ri_codes = [c for c, _, _ in CATALOGO_RETEICA_SIIGO]
+                            ri_labels = [lbl for _, lbl, _ in CATALOGO_RETEICA_SIIGO]
+                            cur_ri_c = str(fac_sel.get("Cta ReteICA") or "").strip()
+                            if float(fac_sel.get("ReteICA", 0.0) or 0.0) <= 0 and cur_ri_c not in ri_codes:
+                                cur_ri_c = ""
+                            idx_ri_def = ri_codes.index(cur_ri_c) if cur_ri_c in ri_codes else 0
+                            sel_ri_lbl = st.selectbox("Cuenta ReteICA (muestra ‰ automático):", ri_labels, index=idx_ri_def, key=f"sel_cri_h2_{r_idx}")
+                            idx_ri_sel = ri_labels.index(sel_ri_lbl)
+                            n_cta_ri, _, tasa_ri = CATALOGO_RETEICA_SIIGO[idx_ri_sel]
+
+                            # Auto-recalcular si cambió la cuenta de retención o la Base Gravable
+                            _ret_sig_k = f"ret_sig_{r_idx}"
+                            _ret_sig_now = (round(float(n_base), 2), n_cta_rf, n_cta_ri)
+                            if _ret_sig_k not in st.session_state:
+                                st.session_state[_ret_sig_k] = (round(float(fac_sel["Base"]), 2), cur_rf_c, cur_ri_c)
+                            if st.session_state[_ret_sig_k] != _ret_sig_now:
+                                st.session_state[f"rf_h2_{r_idx}"] = round(float(n_base) * tasa_rf, 2)
+                                st.session_state[f"ri_h2_{r_idx}"] = round(float(n_base) * tasa_ri, 2)
+                                st.session_state[_ret_sig_k] = _ret_sig_now
+
+                            c_rv1, c_rv2 = st.columns(2)
+                            with c_rv1:
+                                n_rfte = st.number_input(f"ReteFuente ({tasa_rf*100:g}%) ($):", value=float(st.session_state.get(f"rf_h2_{r_idx}", float(fac_sel["ReteFuente"]))), step=100.0, key=f"rf_h2_{r_idx}")
+                            with c_rv2:
+                                n_rica = st.number_input(f"ReteICA ({tasa_ri*1000:g}‰) ($):", value=float(st.session_state.get(f"ri_h2_{r_idx}", float(fac_sel["ReteICA"]))), step=100.0, key=f"ri_h2_{r_idx}")
+
+                            if st.button(f"⚡ Recalcular Retenciones sobre Base (${n_base:,.0f})", key=f"btn_recalc_ret_{r_idx}", use_container_width=True):
+                                st.session_state[f"rf_h2_{r_idx}"] = round(float(n_base) * tasa_rf, 2)
+                                st.session_state[f"ri_h2_{r_idx}"] = round(float(n_base) * tasa_ri, 2)
+                                st.rerun()
 
                         # BOTONES RAPIDOS PARA AGREGAR APARTADOS ADICIONALES A ESTA FACTURA
                         st.markdown("##### ➕ Agregar Conceptos Adicionales a esta Factura:")
