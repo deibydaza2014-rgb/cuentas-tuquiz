@@ -3312,9 +3312,10 @@ try:
                     if k_ms_terc not in st.session_state:
                         st.session_state[k_ms_terc] = def_lbls
                     else:
-                        validos_act = [l for l in st.session_state[k_ms_terc] if l in lbl_to_fac]
-                        # Si cambiaron las etiquetas (ej. actualización de formato) y quedaron vacías pese a existir terceros_facs, restaurar def_lbls
-                        if not validos_act and def_lbls:
+                        prev_raw = list(st.session_state[k_ms_terc])
+                        validos_act = [l for l in prev_raw if l in lbl_to_fac]
+                        # Solo remapea si había etiquetas viejas que cambiaron de formato; si el usuario dejó la lista vacía ([]), respetarlo
+                        if len(prev_raw) > 0 and len(validos_act) == 0 and def_lbls:
                             st.session_state[k_ms_terc] = def_lbls
                         else:
                             st.session_state[k_ms_terc] = validos_act
@@ -3322,9 +3323,9 @@ try:
                     c_t1, c_t2 = st.columns([1.0, 1.5])
                     with c_t1:
                         st.markdown(f"""
-                        <div class="card-box" style="border-left:5px solid {'#16a34a' if es_val else '#2563eb'};">
-                            <h4 style="margin:0 0 6px 0;">🚢 {ag_row['Proveedor']}</h4>
-                            <p style="margin:0; font-size:14px;">
+                        <div class="card-box" style="border-left:5px solid {'#16a34a' if es_val else '#2563eb'}; color:#0f172a;">
+                            <h4 style="margin:0 0 6px 0; color:#0f172a;">🚢 {ag_row['Proveedor']}</h4>
+                            <p style="margin:0; font-size:14px; color:#1e293b;">
                                 <b>Factura:</b> {ag_row['Factura']} ({ag_row['Comprobante Siigo']})<br>
                                 <b>Fecha Emisión:</b> 📅 {ag_row.get('Fecha', 's/f')}<br>
                                 <b>Total Cobro Agente:</b> <b>${ag_row['Total']:,.2f}</b><br>
@@ -3350,14 +3351,31 @@ try:
                         def _cb_auto_sugerir(_k=k_ms_terc, _lbls=[lbl for lbl, fn in lbl_to_fac.items() if fn in sugeridas_facs], _pq=pq_act, _facs=list(sugeridas_facs)):
                             st.session_state[_k] = _lbls
                             _pq["terceros_facs"] = _facs
+                            _pq["usuario_limpio_terc"] = False
 
-                        st.button(
-                            f"🔎 Auto-traer facturas relacionadas por conceptos sin IVA ({len(sugeridas_facs)} detectadas)",
-                            key=f"btn_autosug_pq_{pq_id}",
-                            disabled=es_val or len(sugeridas_facs) == 0,
-                            use_container_width=True,
-                            on_click=_cb_auto_sugerir,
-                        )
+                        def _cb_limpiar_terc(_k=k_ms_terc, _pq=pq_act):
+                            st.session_state[_k] = []
+                            _pq["terceros_facs"] = []
+                            _pq["usuario_limpio_terc"] = True
+
+                        c_bt1, c_bt2 = st.columns([2.0, 1.0])
+                        with c_bt1:
+                            st.button(
+                                f"🔎 Auto-traer relacionadas ({len(sugeridas_facs)} detectadas)",
+                                key=f"btn_autosug_pq_{pq_id}",
+                                disabled=es_val or len(sugeridas_facs) == 0,
+                                use_container_width=True,
+                                on_click=_cb_auto_sugerir,
+                            )
+                        with c_bt2:
+                            st.button(
+                                "🗑️ Sin Cruces",
+                                key=f"btn_clear_terc_{pq_id}",
+                                disabled=es_val or len(pq_act.get("terceros_facs", [])) == 0,
+                                use_container_width=True,
+                                on_click=_cb_limpiar_terc,
+                                help="Quita todas las facturas de terceros si esta factura del agente no tiene cruces.",
+                            )
 
 
 
