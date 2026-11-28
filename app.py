@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import os
 import io
+import base64
 import re
 import gc
 import json
