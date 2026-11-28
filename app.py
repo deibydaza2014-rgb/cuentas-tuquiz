@@ -1742,7 +1742,7 @@ def renderizar_visor_pdf_oficial(pdf_bytes, nombre_pdf="Factura_DIAN.pdf", key_p
                 try:
                     for p_i in range(min(4, len(doc))):
                         page = doc[p_i]
-                        pil_img = page.render(scale=1.6).to_pil()
+                        pil_img = page.render(scale=2.1).to_pil()
                         buf_png = io.BytesIO()
                         pil_img.save(buf_png, format="PNG")
                         imgs.append(buf_png.getvalue())
@@ -1762,8 +1762,148 @@ def renderizar_visor_pdf_oficial(pdf_bytes, nombre_pdf="Factura_DIAN.pdf", key_p
                 )
             else:
                 st.warning(f"No se pudo renderizar vista previa de imagen ({err_ultimo}); puedes descargarlo con el botón superior.")
-        for idx_im, im_b in enumerate(imgs or [], 1):
-            st.image(im_b, caption=f"{nombre_pdf} — Página {idx_im}", use_container_width=True)
+
+        if imgs:
+            import streamlit.components.v1 as components
+            c_lz1, c_lz2 = st.columns([1.6, 1.0])
+            with c_lz1:
+                usar_lupa = st.checkbox("🔍 Lupa interactiva (pasa el mouse para acercar)", value=True, key=f"chk_lupa_{key_prefix}")
+            with c_lz2:
+                zoom_lupa = st.select_slider(
+                    "Aumento:",
+                    options=[2.0, 2.5, 3.0, 3.5],
+                    value=2.5,
+                    key=f"sld_lupa_{key_prefix}",
+                    label_visibility="collapsed",
+                    disabled=not usar_lupa,
+                )
+
+            if usar_lupa:
+                imgs_html_parts = []
+                for idx_im, im_b in enumerate(imgs, 1):
+                    b64_im = base64.b64encode(im_b).decode("ascii")
+                    imgs_html_parts.append(f"""
+                    <div class="pdf-page-wrap" data-page="{idx_im}">
+                        <div class="pdf-page-badge">Página {idx_im} de {len(imgs)}</div>
+                        <div class="lupa-container">
+                            <img class="pdf-img" src="data:image/png;base64,{b64_im}" alt="Página {idx_im}" />
+                            <div class="lupa-lens"></div>
+                        </div>
+                    </div>
+                    """)
+                html_lupa = f"""
+                <!DOCTYPE html>
+                <html>
+                <head>
+                <style>
+                    * {{ box-sizing: border-box; }}
+                    body {{ margin: 0; padding: 4px; background: transparent; font-family: system-ui, -apple-system, sans-serif; }}
+                    .toolbar {{
+                        display: flex; align-items: center; justify-content: space-between;
+                        background: #0f172a; color: #e2e8f0; padding: 6px 10px;
+                        border-radius: 8px; margin-bottom: 8px; font-size: 12px; gap: 6px;
+                    }}
+                    .toolbar button {{
+                        background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+                        border-radius: 6px; padding: 4px 9px; cursor: pointer; font-size: 12px; font-weight: 600;
+                    }}
+                    .toolbar button:hover {{ background: #2563eb; border-color: #3b82f6; }}
+                    .scroll-area {{
+                        max-height: 760px; overflow: auto; border-radius: 10px;
+                        border: 1px solid #334155; background: #1e293b; padding: 8px;
+                    }}
+                    .pdf-page-wrap {{ margin-bottom: 12px; position: relative; }}
+                    .pdf-page-badge {{
+                        font-size: 11px; color: #cbd5e1; margin-bottom: 4px; font-weight: 600;
+                    }}
+                    .lupa-container {{
+                        position: relative; display: inline-block; width: 100%; cursor: crosshair;
+                        background: #ffffff; border-radius: 6px; overflow: hidden;
+                    }}
+                    .pdf-img {{
+                        display: block; width: 100%; height: auto; user-select: none; -webkit-user-drag: none;
+                    }}
+                    .lupa-lens {{
+                        position: absolute; pointer-events: none; display: none;
+                        width: 240px; height: 150px; border-radius: 12px;
+                        border: 2.5px solid #2563eb;
+                        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255,255,255,0.7);
+                        background-repeat: no-repeat; background-color: #ffffff; z-index: 50;
+                    }}
+                </style>
+                </head>
+                <body>
+                    <div class="toolbar">
+                        <span>🔍 Pasa el mouse sobre la factura para usar la lupa ({zoom_lupa:g}x)</span>
+                        <div>
+                            <button onclick="setPageZoom(-0.2)">➖ Alejar</button>
+                            <button onclick="resetPageZoom()">100%</button>
+                            <button onclick="setPageZoom(0.2)">➕ Acercar</button>
+                        </div>
+                    </div>
+                    <div class="scroll-area" id="scrollArea">
+                        {''.join(imgs_html_parts)}
+                    </div>
+                    <script>
+                        const ZOOM_LENS = {zoom_lupa};
+                        let pageScale = 1.0;
+
+                        function setPageZoom(delta) {{
+                            pageScale = Math.min(2.4, Math.max(0.8, +(pageScale + delta).toFixed(2)));
+                            document.querySelectorAll('.lupa-container').forEach(c => {{
+                                c.style.width = (pageScale * 100) + '%';
+                            }});
+                        }}
+                        function resetPageZoom() {{
+                            pageScale = 1.0;
+                            document.querySelectorAll('.lupa-container').forEach(c => {{
+                                c.style.width = '100%';
+                            }});
+                        }}
+
+                        document.querySelectorAll('.lupa-container').forEach(container => {{
+                            const img = container.querySelector('.pdf-img');
+                            const lens = container.querySelector('.lupa-lens');
+
+                            container.addEventListener('mouseenter', () => {{
+                                lens.style.backgroundImage = `url('${{img.src}}')`;
+                                lens.style.display = 'block';
+                            }});
+                            container.addEventListener('mouseleave', () => {{
+                                lens.style.display = 'none';
+                            }});
+                            container.addEventListener('mousemove', (e) => {{
+                                const rect = img.getBoundingClientRect();
+                                const x = e.clientX - rect.left;
+                                const y = e.clientY - rect.top;
+                                const lw = lens.offsetWidth;
+                                const lh = lens.offsetHeight;
+
+                                const bgW = rect.width * ZOOM_LENS;
+                                const bgH = rect.height * ZOOM_LENS;
+                                lens.style.backgroundSize = `${{bgW}}px ${{bgH}}px`;
+
+                                // Posicionar la lupa centrada en el cursor, sin salirse del borde
+                                let left = x - lw / 2;
+                                let top = y - lh / 2;
+                                left = Math.max(0, Math.min(left, rect.width - lw));
+                                top = Math.max(0, Math.min(top, rect.height - lh));
+                                lens.style.left = left + 'px';
+                                lens.style.top = top + 'px';
+
+                                const bgX = -(x * ZOOM_LENS - lw / 2);
+                                const bgY = -(y * ZOOM_LENS - lh / 2);
+                                lens.style.backgroundPosition = `${{bgX}}px ${{bgY}}px`;
+                            }});
+                        }});
+                    </script>
+                </body>
+                </html>
+                """
+                components.html(html_lupa, height=820, scrolling=False)
+            else:
+                for idx_im, im_b in enumerate(imgs, 1):
+                    st.image(im_b, caption=f"{nombre_pdf} — Página {idx_im}", use_container_width=True)
     else:
         st.caption("Vista previa de imagen no disponible en este servidor; usa el botón superior para descargar y abrir el PDF.")
 
