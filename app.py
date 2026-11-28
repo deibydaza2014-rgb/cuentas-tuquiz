@@ -187,6 +187,29 @@ CATALOGO_RETEICA_SIIGO = [
 TASA_POR_CTA_RFTE = {c: (lbl, rate) for c, lbl, rate in CATALOGO_RETEFUENTE_SIIGO}
 TASA_POR_CTA_RICA = {c: (lbl, rate) for c, lbl, rate in CATALOGO_RETEICA_SIIGO}
 
+# Catálogo rápido de Cuentas PUC (Costo 61xx / Gasto 51xx / Inventario 14xx) según actividad económica
+CATALOGO_CUENTAS_PUC_RAPIDO = [
+    ("61800101", "61800101 — Costo de Servicios / Mantenimiento Maquinaria"),
+    ("61359501", "61359501 — Costo de Ventas / Compras Operativas"),
+    ("14350101", "14350101 — Inventario Mercancías / Repuestos"),
+    ("14650501", "14650501 — Inventarios en Tránsito (Importaciones)"),
+    ("51451501", "51451501 — Gasto Mantenimiento y Reparaciones (Maquinaria)"),
+    ("51451001", "51451001 — Gasto Mantenimiento Instalaciones / Ferretería"),
+    ("51359501", "51359501 — Gasto de Servicios Generales / Técnicos"),
+    ("51355001", "51355001 — Gasto Transporte, Fletes y Acarreos"),
+    ("51352001", "51352001 — Gasto Software, Licencias y Tecnología"),
+    ("51353501", "51353501 — Gasto Telecomunicaciones / Internet"),
+    ("51103501", "51103501 — Gasto Honorarios y Asesoría Técnica"),
+    ("51201001", "51201001 — Gasto Arrendamientos"),
+    ("51302501", "51302501 — Gasto Seguros y Pólizas"),
+    ("51550501", "51550501 — Gasto Viajes y Hospedaje"),
+    ("51952501", "51952501 — Gasto Elementos de Aseo y Cafetería"),
+    ("51953001", "51953001 — Gasto Útiles, Papelería y Fotocopias"),
+    ("51953501", "51953501 — Gasto Combustibles y Lubricantes"),
+    ("53950501", "53950501 — Gastos No Deducibles"),
+]
+
+
 COMPROBANTES_SIIGO_OFICIAL = [
     "1 - Ajustes contables", "2 - Depreciación", "3 - Costeo", "4 - Diferidos",
     "5 - Legalización de viaticos", "6 - Legalización de Caja menores",
@@ -465,6 +488,10 @@ def guardar_estado_en_disco(empresa_dict):
                 "terceros_facs": list(pv.get("terceros_facs", [])),
                 "modo": pv.get("modo", "triangulacion"),
                 "validado": bool(st.session_state.get(f"paquete_listo_{pk}", pv.get("validado", False))),
+                "notas_nd_solo_nota": list(pv.get("notas_nd_solo_nota", [])),
+                "recordatorios_pago": dict(pv.get("recordatorios_pago", {})),
+                "usuario_limpio_terc": bool(pv.get("usuario_limpio_terc", False)),
+                "auto_scan_done": bool(pv.get("auto_scan_done", False)),
             }
         payload = {
             "fecha_guardado": datetime.datetime.now().strftime("%d/%m/%Y %I:%M:%S %p"),
@@ -739,34 +766,92 @@ def clasificar_factura_colombia(nit_e, nom_e, base, iva, tipo_doc, regimen, empr
         if not es_exento_ret and base >= TOPE_COMPRAS_27_UVT:
             rfte, cta_rfte = round(base * 0.025, 2), "23654001"
             rica, cta_rica = round(base * 0.01104, 2), "23680501"
-    elif any(k in nom_up for k in ["HOTEL", "ESTELAR", "GENOVA", "VITTAPARK"]):
-        cta_p, cta_c, cta_iva = "51550501", "23359501", "24081501"
-        cat = "Gasto Viaje / Hospedaje"
-        desc = f"Alojamiento / Viaje - {str(nom_e)[:28]}"
-        if not es_exento_ret and base >= TOPE_SERVICIOS_4_UVT:
+    elif any(k in nom_up for k in ["INGENIER", "MANTENIMIENTO", "REPARACION", "MECANIC", "ELECTRON", "ELECTRIC", "TORNO", "SOLDADUR", "TECNIC", "CALIBRACION", "MONTAJE", "INSTALACION", "AUTOMATIZ", "HIDRAULIC", "NEUMATIC", "TALLER", "ACONDICION"]):
+        # Según actividad económica (maquinaria/reparación/industria) -> Costo de Servicios y Mantenimiento (61800101) o Gasto Mantenimiento (51451501)
+        act_u = str((empresa_dict or {}).get("actividad", "")).upper()
+        es_act_maq = any(k in act_u for k in ["MAQUIN", "REPARAC", "INDUSTR", "SERVIC", "COMERCIO"])
+        cta_p = "61800101" if es_act_maq else "51451501"
+        cta_c, cta_iva = "23359501", "24081501"
+        cat = "Costo Servicio / Mantenimiento (6180)" if es_act_maq else "Mantenimiento y Reparaciones (5145)"
+        desc = f"Servicio / Mantenimiento técnico - {str(nom_e)[:26]}"
+        if not es_exento_ret and not es_gc_y_auto and base >= TOPE_SERVICIOS_4_UVT:
+            rfte, cta_rfte = round(base * 0.04, 2), "23652503"
+            rica, cta_rica = round(base * 0.00966, 2), "23680505"
+    elif any(k in nom_up for k in ["HONORARIO", "ASESOR", "CONSULTOR", "ABOGAD", "JURIDIC", "CONTAD", "AUDITOR", "REVISORIA", "ARQUITECT"]):
+        cta_p, cta_c, cta_iva = "51103501", "23352501", "24081501"
+        cat = "Honorarios y Asesoría (5110)"
+        desc = f"Honorarios / Asesoría - {str(nom_e)[:28]}"
+        if not es_exento_ret and not es_gc_y_auto:
+            rfte, cta_rfte = round(base * 0.11, 2), "23651501"
+            rica, cta_rica = round(base * 0.00966, 2), "23680505"
+    elif any(k in nom_up for k in ["ARREND", "ALQUILER", "INMOBILIARIA", "CANON"]):
+        cta_p, cta_c, cta_iva = "51201001", "23354001", "24081501"
+        cat = "Arrendamientos (5120)"
+        desc = f"Arrendamiento - {str(nom_e)[:28]}"
+        if not es_exento_ret and not es_gc_y_auto and base >= TOPE_SERVICIOS_4_UVT:
             rfte, cta_rfte = round(base * 0.035, 2), "23654004"
             rica, cta_rica = round(base * 0.00966, 2), "23680505"
-    elif "SIIGO" in nom_up or "SOFTWARE" in nom_up or "MICROSOFT" in nom_up:
+    elif any(k in nom_up for k in ["SEGURO", "ASEGURADORA", "SURA", "ALLIANZ", "MAPFRE", "LIBERTY", "BOLIVAR", "POLIZA"]):
+        cta_p, cta_c, cta_iva = "51302501", "23355501", "24081501"
+        cat = "Seguros y Pólizas (5130)"
+        desc = f"Seguros / Póliza - {str(nom_e)[:28]}"
+    elif any(k in nom_up for k in ["HOMECENTER", "SODIMAC", "FERRETERIA", "CONSTRUCTOR", "TORNILL", "HERRAMIENT"]):
+        cta_p, cta_c, cta_iva = "51451001", "23359501", "24081001"
+        cat = "Mantenimiento / Ferretería (5145)"
+        desc = f"Mantenimiento / Ferretería - {str(nom_e)[:26]}"
+        if not es_exento_ret and not es_gc_y_auto and base >= TOPE_COMPRAS_27_UVT:
+            rfte, cta_rfte = round(base * 0.025, 2), "23654001"
+            rica, cta_rica = round(base * 0.01104, 2), "23680501"
+    elif any(k in nom_up for k in ["HOTEL", "ESTELAR", "GENOVA", "VITTAPARK"]):
+        cta_p, cta_c, cta_iva = "51550501", "23359501", "24081501"
+        cat = "Gasto Viaje / Hospedaje (5155)"
+        desc = f"Alojamiento / Viaje - {str(nom_e)[:28]}"
+        if not es_exento_ret and not es_gc_y_auto and base >= TOPE_SERVICIOS_4_UVT:
+            rfte, cta_rfte = round(base * 0.035, 2), "23654004"
+            rica, cta_rica = round(base * 0.00966, 2), "23680505"
+    elif any(k in nom_up for k in ["SIIGO", "SOFTWARE", "MICROSOFT", "CLOUD", "SISTEMAS", "TECNOLOG", "DIGITAL"]):
         cta_p, cta_c, cta_iva = "51352001", "23359501", "24081501"
-        cat = "Software y Tecnología"
+        cat = "Software y Tecnología (5135)"
         desc = f"Software / Tecnología - {str(nom_e)[:28]}"
+    elif any(k in nom_up for k in ["CLARO", "MOVISTAR", "TIGO", "ETB", "TELECOM", "INTERNET", "COMUNICACION"]):
+        cta_p, cta_c, cta_iva = "51353501", "23359501", "24081501"
+        cat = "Telecomunicaciones (5135)"
+        desc = f"Servicios Telecom - {str(nom_e)[:28]}"
+    elif any(k in nom_up for k in ["COMBUSTIBLE", "TERPEL", "PRIMAX", "TEXACO", "BIOMAX", "GASOLINA", "ESTACION DE SERVICIO"]):
+        cta_p, cta_c, cta_iva = "51953501", "23359501", "24081001"
+        cat = "Combustibles y Lubricantes (5195)"
+        desc = f"Combustible - {str(nom_e)[:28]}"
+    elif any(k in nom_up for k in ["EXITO", "CARULLA", "JUMBO", "ALKOSTO", "D1", "ARA", "OLIMPICA", "RESTAURANTE", "CAFETER"]):
+        cta_p, cta_c, cta_iva = "51952501", "23359501", "24081001"
+        cat = "Aseo, Cafetería y Suministros (5195)"
+        desc = f"Suministros / Cafetería - {str(nom_e)[:26]}"
     elif any(k in nom_up for k in ["PANAMERICANA", "LIBRERIA", "PAPELERIA"]):
         cta_p, cta_c, cta_iva = "51953001", "23359501", "24081001"
-        cat = "Papelería y Útiles"
+        cat = "Papelería y Útiles (5195)"
         desc = f"Papelería - {str(nom_e)[:28]}"
+    elif any(k in nom_up for k in ["SERVICIO", "SOLUCION", "GESTION", "OPERADOR", "ASEO", "VIGILANCIA", "PUBLICIDAD", "DISENO", "IMPRESION", "MANTEN"]):
+        cta_p, cta_c, cta_iva = "51359501", "23359501", "24081501"
+        cat = "Gasto de Servicios (5135)"
+        desc = f"Servicio operativo - {str(nom_e)[:28]}"
+        if not es_exento_ret and not es_gc_y_auto and base >= TOPE_SERVICIOS_4_UVT:
+            rfte, cta_rfte = round(base * 0.04, 2), "23652503"
+            rica, cta_rica = round(base * 0.00966, 2), "23680505"
     else:
-        cta_iva = "24081001"
+        # Clasificación por actividad económica (Costo de Ventas / Costo de Servicios / Gasto Servicios — sin mandar a Diversos 51959501)
         if base >= 500000:
-            cta_p, cta_c = "14350101", "22050501"
-            cat = "Compra Mercancías"
+            cta_p, cta_c, cta_iva = "14350101", "22050501", "24081001"
+            cat = "Compra Mercancías / Repuestos (1435)"
             desc = f"Compra mercancías - {str(nom_e)[:28]}"
-            if not es_exento_ret and base >= TOPE_COMPRAS_27_UVT:
+            if not es_exento_ret and not es_gc_y_auto and base >= TOPE_COMPRAS_27_UVT:
                 rfte, cta_rfte = round(base * 0.025, 2), "23654001"
                 rica, cta_rica = round(base * 0.01104, 2), "23680501"
         else:
-            cta_p, cta_c = "51959501", "23359501"
-            cat = "Gastos Generales"
-            desc = f"Gastos generales - {str(nom_e)[:28]}"
+            cta_p, cta_c, cta_iva = "51359501", "23359501", "24081501"
+            cat = "Gasto de Servicios / Operativo (5135)"
+            desc = f"Servicio / Operación - {str(nom_e)[:28]}"
+            if not es_exento_ret and not es_gc_y_auto and base >= TOPE_SERVICIOS_4_UVT:
+                rfte, cta_rfte = round(base * 0.04, 2), "23652503"
+                rica, cta_rica = round(base * 0.00966, 2), "23680505"
 
     # Aplicar memoria de aprendizaje del proveedor si existe
     if memoria_dict and nc in memoria_dict:
@@ -2953,7 +3038,24 @@ try:
                             reg_cur = str(fac_sel.get("Régimen Fiscal Emisor", "O-48"))
                             reg_def = next((i for i, o in enumerate(reg_opts) if reg_cur.split()[0] in o), 0)
                             n_reg = st.selectbox("Régimen Fiscal Emisor:", reg_opts, index=reg_def, key=f"reg_h2_{r_idx}")
-                            n_cta_p = st.text_input("Cuenta Principal (Costo/Gasto/Inv):", value=str(fac_sel["Cta Principal"]), key=f"cp_h2_{r_idx}")
+                            _k_cp = f"cp_h2_{r_idx}"
+                            if _k_cp not in st.session_state:
+                                st.session_state[_k_cp] = str(fac_sel["Cta Principal"])
+                            _puc_opts = ["— Elegir cuenta rápida (Costo / Gasto / Mant. / Servicio) —"] + [lbl for _, lbl in CATALOGO_CUENTAS_PUC_RAPIDO]
+                            _puc_map = {lbl: cod for cod, lbl in CATALOGO_CUENTAS_PUC_RAPIDO}
+
+                            def _cb_sel_puc_rapido(_k_sel=f"sel_puc_rap_{r_idx}", _k_dst=_k_cp, _mp=_puc_map):
+                                v_s = st.session_state.get(_k_sel, "")
+                                if v_s in _mp:
+                                    st.session_state[_k_dst] = _mp[v_s]
+
+                            st.selectbox(
+                                "⚡ Cambiar rápido a Costo / Gasto / Mantenimiento / Servicio:",
+                                _puc_opts,
+                                key=f"sel_puc_rap_{r_idx}",
+                                on_change=_cb_sel_puc_rapido,
+                            )
+                            n_cta_p = st.text_input("Cuenta Principal (Costo/Gasto/Inv):", key=_k_cp)
                             n_cta_c = st.text_input("Cuenta Pasivo (CxP):", value=str(fac_sel["Cuenta Pasivo Especifica"]), key=f"cc_h2_{r_idx}")
                             n_cta_iva = st.text_input("Cuenta IVA (24081001 / 24081501):", value=str(fac_sel["Cta IVA"]), key=f"civa_h2_{r_idx}")
                             n_asume = st.checkbox("🛡️ Impuestos Asumidos (Llevar ReteFuente y ReteICA a 53152001)", value=bool(fac_sel["Impuestos Asumidos"]), key=f"asu_h2_{r_idx}")
