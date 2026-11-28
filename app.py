@@ -3475,9 +3475,11 @@ try:
 
                     modo_act = pq_act.get("modo", "triangulacion")
 
-                    # Los 3 botones claros de tratamiento
+                    # Botones de tratamiento contable + botón de Nota Gasto No Deducible (solo recordatorio, NO entra a contabilidad)
                     st.markdown("##### 🎯 Tratamiento Contable del Paquete / Diferencia:")
-                    cb_m1, cb_m2, cb_m3 = st.columns(3)
+                    k_show_nota_nd = f"show_nota_nd_pq_{pq_id}"
+                    notas_nd_list = pq_act.setdefault("notas_nd_solo_nota", [])
+                    cb_m1, cb_m2, cb_m3, cb_m4 = st.columns(4)
                     with cb_m1:
                         if st.button("📋 Traer de la Pestaña 2", disabled=es_val, use_container_width=True, key=f"btn_m_h2_{pq_id}"):
                             pq_act["modo"] = "hoja2"
@@ -3490,6 +3492,48 @@ try:
                         if st.button("🔴 Gasto No Deducible (53950501)", disabled=es_val, use_container_width=True, key=f"btn_m_nd_{pq_id}"):
                             pq_act["modo"] = "no_deducible"
                             st.rerun()
+                    with cb_m4:
+                        if st.button("📝 + Gasto No Deducible (Solo Nota)", use_container_width=True, key=f"btn_m_notand_{pq_id}", help="Guarda un gasto no deducible únicamente como nota/recordatorio sin meterlo en la contabilidad."):
+                            st.session_state[k_show_nota_nd] = not st.session_state.get(k_show_nota_nd, False)
+                            st.rerun()
+
+                    if st.session_state.get(k_show_nota_nd, False):
+                        with st.container(border=True):
+                            st.markdown("**📝 Agregar Nota de Gasto No Deducible** *(solo recordatorio — NO se incluye en el asiento ni en Siigo)*")
+                            cn1, cn2, cn3 = st.columns([2.2, 1.2, 0.9])
+                            with cn1:
+                                txt_nnd = st.text_input("Concepto / Nota:", placeholder="Ej. Gastos destino sin factura DIAN — revisar al pagar", key=f"inp_txt_nnd_{pq_id}")
+                            with cn2:
+                                val_nnd = st.number_input("Valor ($):", min_value=0.0, value=0.0, step=1000.0, key=f"inp_val_nnd_{pq_id}")
+                            with cn3:
+                                st.write("")
+                                if st.button("💾 Guardar Nota", type="primary", use_container_width=True, key=f"btn_save_nnd_{pq_id}"):
+                                    if txt_nnd.strip() or val_nnd > 0:
+                                        notas_nd_list.append({
+                                            "nota": txt_nnd.strip() or "Gasto No Deducible (sin soporte)",
+                                            "valor": round(float(val_nnd), 2),
+                                            "fecha_nota": datetime.date.today().strftime("%d/%m/%Y"),
+                                        })
+                                        guardar_estado_en_disco(empresa)
+                                        st.session_state[k_show_nota_nd] = False
+                                        st.rerun()
+                                    else:
+                                        st.warning("Escribe una nota o un valor.")
+
+                    if notas_nd_list:
+                        tot_nnd = sum(float(x.get("valor", 0.0)) for x in notas_nd_list)
+                        with st.container(border=True):
+                            st.markdown(f"📝 **Notas de Gastos No Deducibles (NO entran en la contabilidad) — Total anotado:** `${tot_nnd:,.2f}`")
+                            for idx_nnd, item_nnd in enumerate(notas_nd_list):
+                                cnl, cnb = st.columns([5.0, 0.6])
+                                with cnl:
+                                    st.markdown(f"- **${float(item_nnd.get('valor', 0.0)):,.2f}** — {item_nnd.get('nota', '')} *(anotado {item_nnd.get('fecha_nota', '')})*")
+                                with cnb:
+                                    def _cb_del_nnd(_lst=notas_nd_list, _i=idx_nnd, _emp=empresa):
+                                        if 0 <= _i < len(_lst):
+                                            _lst.pop(_i)
+                                            guardar_estado_en_disco(_emp)
+                                    st.button("🗑️", key=f"btn_del_nnd_{pq_id}_{idx_nnd}", on_click=_cb_del_nnd, help="Eliminar esta nota")
 
                     # Nota: faltantes_nd=0.0 intencionalmente para que los recordatorios de pago NO se metan en la contabilización
                     df_as_pq, dif_pq = construir_asiento_triangulacion(ag_row, df_terc_sel, modo=modo_act, faltantes_nd=0.0)
