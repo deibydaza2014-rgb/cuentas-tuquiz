@@ -1242,6 +1242,21 @@ def buscar_pdf_factura_en_store(pdf_store, fac_row, pdf_store_raw=None, nit_rece
     return None, ""
 
 
+def _fecha_valida_triangulacion(f_ag_dt, fecha_cand_str, max_dias_despues=5):
+    """
+    Valida la regla de triangulación: la factura del tercero debe ser ANTERIOR a la fecha
+    de la factura del agente, o máximo hasta `max_dias_despues` (5) días DESPUÉS.
+    Retorna (es_valida, delta_dias_con_signo).
+    """
+    if pd.isna(f_ag_dt):
+        return True, 0
+    f_r = pd.to_datetime(fecha_cand_str, dayfirst=True, errors="coerce")
+    if pd.isna(f_r):
+        return True, 0
+    delta = int((f_r - f_ag_dt).days)
+    return (delta <= max_dias_despues), delta
+
+
 def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
     """
     Cruza los conceptos SIN IVA detectados en el PDF del Agente contra las demás facturas
@@ -1265,11 +1280,17 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
 
     from itertools import combinations
     usadas = set()
+    f_ag_dt = pd.to_datetime(ag_row.get("Fecha"), dayfirst=True, errors="coerce")
 
     def _es_nota_credito(row_r):
         tc_r = str(row_r.get("Tipo Comp", "") or "").strip()
         fn_r = str(row_r.get("Factura", "") or "").strip().upper()
         return tc_r == "17" or fn_r.startswith("NC-") or fn_r.startswith("NC ")
+
+    # Filtrar candidatos por ventana de fecha: antes de la factura del agente y máximo 5 días después
+    if df_cands is not None and not df_cands.empty and pd.notna(f_ag_dt):
+        _mask_f_ok = df_cands["Fecha"].apply(lambda x: _fecha_valida_triangulacion(f_ag_dt, x, max_dias_despues=5)[0])
+        df_cands = df_cands[_mask_f_ok].copy()
 
     # 1) Cruce directo contra cada concepto SIN IVA del PDF del Agente (individual o suma exacta del mismo tercero)
     for c in (conceptos_sin_iva or []):
@@ -1392,7 +1413,7 @@ def sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva):
                 f_r = pd.to_datetime(r.get("Fecha"), errors="coerce")
                 cerca_fecha = True
                 if pd.notna(f_ag) and pd.notna(f_r):
-                    cerca_fecha = abs((f_r - f_ag).days) <= 25
+                    cerca_fecha = (f_r - f_ag).days <= 5
                 if cerca_fecha and fn not in usadas:
                     usadas.add(fn)
                     sugeridas.append(fn)
@@ -1424,10 +1445,13 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
             ))
 
     df_disp = df_cands[~df_cands["Factura"].astype(str).str.strip().isin(sel_set)].copy() if (df_cands is not None and not df_cands.empty) else pd.DataFrame()
+    f_ag = pd.to_datetime(ag_row.get("Fecha"), dayfirst=True, errors="coerce")
     if not df_disp.empty:
         _es_nc_mask = (df_disp["Tipo Comp"].astype(str).str.strip() == "17") | (df_disp["Factura"].astype(str).str.strip().str.upper().str.startswith("NC-")) | (df_disp["Factura"].astype(str).str.strip().str.upper().str.startswith("NC "))
         df_disp = df_disp[~_es_nc_mask].copy()
-    f_ag = pd.to_datetime(ag_row.get("Fecha"), dayfirst=True, errors="coerce")
+    if not df_disp.empty and pd.notna(f_ag):
+        _mask_f_disp = df_disp["Fecha"].apply(lambda x: _fecha_valida_triangulacion(f_ag, x, max_dias_despues=5)[0])
+        df_disp = df_disp[_mask_f_disp].copy()
     faltantes = []
 
     # Pre-agrupar facturas disponibles por NIT Emisor para buscar sumas del mismo tercero
@@ -1436,7 +1460,7 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
         for _, r in df_disp.iterrows():
             nit_k = nit_limpio(r.get("NIT Emisor", "")) or str(r.get("Proveedor", "")).strip().upper()[:18]
             f_r = pd.to_datetime(r.get("Fecha"), dayfirst=True, errors="coerce")
-            dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 99
+            dias = int((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else -999
             grupos_nit.setdefault(nit_k, []).append({
                 "factura": str(r["Factura"]).strip(),
                 "proveedor": str(r.get("Proveedor", ""))[:26],
@@ -1482,7 +1506,7 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
             if len(items_n) < 2:
                 continue
             # Priorizar las 12 más cercanas en fecha para mantener velocidad instantánea
-            pool = sorted(items_n, key=lambda x: x["dias"])[:12]
+            pool = sorted(items_n, key=lambda x: abs(x["dias"]))[:12]
             for k_sz in (2, 3):
                 if len(pool) < k_sz:
                     continue
@@ -1497,7 +1521,8 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
                     pct_dif = d_min / val_obj if val_obj > 0 else 1.0
                     # Solo sugerir sumas muy buenas (<= 5% o <= $10,000)
                     if pct_dif <= 0.05 or d_min <= 10000.0:
-                        dias_prom = sum(x["dias"] for x in comb) / len(comb)
+                        dias_prom = sum(abs(x["dias"]) for x in comb) / len(comb)
+                        dias_signed = int(round(sum(x["dias"] for x in comb) / len(comb)))
                         fechas_txt = " + ".join(dict.fromkeys([x["fecha"] for x in comb]))
                         cands_rank.append({
                             "es_suma": True,
@@ -1505,10 +1530,10 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
                             "factura": " + ".join([x["factura"] for x in comb]),
                             "proveedor": comb[0]["proveedor"],
                             "fecha": fechas_txt,
-                            "dias": int(round(dias_prom)),
+                            "dias": dias_signed,
                             "total": round(s_tot, 2),
                             "dif": round(d_min, 2),
-                            "score": (pct_dif * 100.0) + (dias_prom * 0.12) - 1.5,  # Bonus ligero por suma exacta
+                            "score": (pct_dif * 100.0) + (min(dias_prom, 60) * 0.12) - 1.5,
                         })
 
         # B) Buscar facturas individuales cercanas
@@ -1526,17 +1551,17 @@ def detectar_faltantes_y_sugerencias(ag_row, df_cands, conceptos_sin_iva, facs_s
                 if pct_dif <= 0.20 or d_min <= 50000.0:
                     f_str = str(r.get("Fecha", "") or "s/f").strip()
                     f_r = pd.to_datetime(f_str, dayfirst=True, errors="coerce")
-                    dias = abs((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else 99
+                    dias = int((f_r - f_ag).days) if (pd.notna(f_ag) and pd.notna(f_r)) else -999
                     cands_rank.append({
                         "es_suma": False,
                         "facturas": [fn],
                         "factura": fn,
                         "proveedor": str(r.get("Proveedor", ""))[:26],
                         "fecha": f_str,
-                        "dias": int(dias),
+                        "dias": dias,
                         "total": round(vt, 2),
                         "dif": round(d_min, 2),
-                        "score": (pct_dif * 100.0) + (min(dias, 60) * 0.15),
+                        "score": (pct_dif * 100.0) + (min(abs(dias), 60) * 0.15),
                     })
 
         cands_rank.sort(key=lambda x: x["score"])
@@ -3263,7 +3288,7 @@ try:
                     conceptos_sin_iva = extraer_conceptos_sin_iva_pdf(pdf_ag_b)
                     sugeridas_facs, df_cruce_sin_iva, motivo_por_fac = sugerir_terceros_triangulacion(ag_row, df_cands, conceptos_sin_iva)
 
-                    # Si el paquete aún no tiene selección manual ni está validado, pre-cargar automáticamente las facturas que cruzan
+                    # Si el paquete aún no tiene selección manual ni está validado, pre-cargar automáticamente las facturas que cruzan (solo fecha <= agente + 5 días)
                     if not es_val and not pq_act.get("terceros_facs") and sugeridas_facs and not pq_act.get("usuario_limpio_terc", False):
                         pq_act["terceros_facs"] = list(sugeridas_facs)
                         pq_act["auto_scan_done"] = True
@@ -3381,7 +3406,7 @@ try:
                                                 facs_vinc = sg["facturas"]
                                                 lbls_vinc = [l for l, fn in lbl_to_fac.items() if fn in facs_vinc]
                                                 if lbls_vinc:
-                                                    dias_txt = f"±{sg['dias']}d" if sg["dias"] < 90 else "s/f"
+                                                    dias_txt = ("mismo día" if sg["dias"] == 0 else (f"+{sg['dias']}d" if sg["dias"] > 0 else f"{sg['dias']}d")) if sg["dias"] > -900 else "s/f"
                                                     pref_ic = f"🧩 {len(facs_vinc)} facs:" if sg.get("es_suma") else "➕"
                                                     f_corta = "+".join([f[:5] for f in str(sg["fecha"]).split(" + ")][:2])
                                                     prov_c = str(sg["proveedor"])[:14]
